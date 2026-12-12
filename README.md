@@ -237,7 +237,7 @@ opca ca init home-root --cn "Home Root CA" --org "Home" --ttl 10y --root-vault P
 # Create a dedicated Intermediate CA for Home Assistant mTLS clients
 opca ca intermediate ha-clients \
   --issuer home-root --issuer-vault PKI-Root --ca-vault PKI-Intermediate \
-  --cn "Home Assistant Clients CA" --ttl 5y
+  --cn "Home Assistant Clients CA" --key-type ecdsa-p384 --ttl 5y
 
 # Export the full CA chain PEM (Intermediate + Root) for Home Assistant
 opca ca export ha-clients --chain --out ./ha-clients-ca.pem

@@ -28,7 +28,7 @@ Check existing CAs first with `opca ca list --non-interactive --json`.
    ```bash
    opca ca intermediate ha-clients \
      --issuer home-root --issuer-vault PKI-Root --ca-vault PKI-Intermediate \
-     --cn "Home Assistant Clients CA" --ttl 5y --non-interactive --json
+     --cn "Home Assistant Clients CA" --key-type ecdsa-p384 --ttl 5y --non-interactive --json
    ```
 3. Export the **public** CA chain PEM (Intermediate + Root) for Home Assistant:
    ```bash
