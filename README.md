@@ -315,6 +315,36 @@ opca cert renew ha-iphone --ttl 365d --revoke-old
 
 ---
 
+## AI Agent Skills
+
+`opca` ships two embedded Agent Skills:
+
+- **[`opca`](skills/opca/SKILL.md)** — General X.509/TLS & OpenSSH CA workflows (`--non-interactive --json`, vault separation, `op://` secret hygiene).
+- **[`opca-home-assistant-mtls`](skills/opca-home-assistant-mtls/SKILL.md)** — End-to-end Home Assistant 2026.12+ Nabu Casa mTLS setup for Android, Android Watch (Wear OS), and iPhone.
+
+```bash
+# Install all bundled skills locally (defaults to ~/.agents/skills/)
+opca skills install
+
+# Or install a single skill / target a specific agent / project / custom path
+opca skills install --skill opca-home-assistant-mtls
+opca skills install --scope project
+opca skills install --agent claude         # also supports: agents, codex, gemini, all
+opca skills install --dir /path/to/skills --force
+
+# Inspect embedded skills
+opca skills list
+opca skills show --skill opca-home-assistant-mtls
+```
+
+Or install directly from GitHub via the Skills CLI:
+
+```bash
+npx skills add chrillebile/opca
+```
+
+---
+
 ## Development & Testing
 
 ```bash
