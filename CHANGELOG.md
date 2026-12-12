@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/chrillebile/opca/compare/v0.3.0...v0.3.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* harden CRL chain verification, weak key approval, name constraints, and SAN serialization ([#4](https://github.com/chrillebile/opca/issues/4)) ([fb83da8](https://github.com/chrillebile/opca/commit/fb83da8e0c78745407d690b2bbf7fcf1ea9c2aac))
+
 ## [0.3.0](https://github.com/chrillebile/opca/compare/v0.2.0...v0.3.0) (2026-12-12)
 
 
