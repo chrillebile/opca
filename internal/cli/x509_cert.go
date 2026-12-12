@@ -168,6 +168,7 @@ func newCertSignCmd(rt *appRuntime) *cobra.Command {
 		ocspURLs      []string
 		destVault     string
 		allowRootLeaf bool
+		allowWeakKey  bool
 		outCert       string
 		outChain      string
 		force         bool
@@ -191,6 +192,14 @@ func newCertSignCmd(rt *appRuntime) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("read CSR %q: %w", csrPath, err)
 			}
+			weakWarn, err := ca.CheckCSRPublicKeyStrength(csrBytes)
+			if err != nil {
+				return err
+			}
+			approvedWeakKey, err := rt.confirmWeakKeyApproval(weakWarn, allowWeakKey)
+			if err != nil {
+				return err
+			}
 			profile, err := ca.ParseProfile(profileStr)
 			if err != nil {
 				return err
@@ -208,6 +217,7 @@ func newCertSignCmd(rt *appRuntime) *cobra.Command {
 				Vault:                 rt.caVault(cfg, ""),
 				DestVault:             destVault,
 				AllowRootLeaf:         allowRootLeaf,
+				AllowWeakKey:          approvedWeakKey,
 				CAName:                caName,
 				CSRPEM:                csrBytes,
 				CommonName:            cn,
@@ -246,6 +256,7 @@ func newCertSignCmd(rt *appRuntime) *cobra.Command {
 	cmd.Flags().StringSliceVar(&ocspURLs, "ocsp-url", nil, "Override OCSP responder URL(s)")
 	cmd.Flags().StringVar(&destVault, "dest-vault", "", "Optional destination vault for the signed certificate")
 	cmd.Flags().BoolVar(&allowRootLeaf, "allow-root-leaf", false, "Allow signing a leaf certificate directly from a Root CA")
+	cmd.Flags().BoolVar(&allowWeakKey, "allow-weak-key", false, "Approve signing a CSR with a weak or non-standard public key")
 	cmd.Flags().StringVar(&outCert, "out-cert", "", "Write certificate PEM to path")
 	cmd.Flags().StringVar(&outChain, "out-chain", "", "Write full chain PEM to path")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing output files")
@@ -486,6 +497,7 @@ func newCertRenewCmd(rt *appRuntime) *cobra.Command {
 		revokeOld     bool
 		destVault     string
 		allowRootLeaf bool
+		allowWeakKey  bool
 		outCert       string
 		outKey        string
 		outChain      string
@@ -541,16 +553,26 @@ func newCertRenewCmd(rt *appRuntime) *cobra.Command {
 				}
 			}
 			var csrBytes []byte
+			var approvedWeakKey bool
 			if csrPath != "" {
 				csrBytes, err = os.ReadFile(csrPath)
 				if err != nil {
 					return fmt.Errorf("read CSR %q: %w", csrPath, err)
+				}
+				weakWarn, err := ca.CheckCSRPublicKeyStrength(csrBytes)
+				if err != nil {
+					return err
+				}
+				approvedWeakKey, err = rt.confirmWeakKeyApproval(weakWarn, allowWeakKey)
+				if err != nil {
+					return err
 				}
 			}
 			res, err := svc.RenewX509Cert(cmd.Context(), service.RenewCertRequest{
 				Vault:            rt.caVault(cfg, ""),
 				DestVault:        destVault,
 				AllowRootLeaf:    allowRootLeaf,
+				AllowWeakKey:     approvedWeakKey,
 				Query:            args[0],
 				TTL:              ttl,
 				CSRPEM:           csrBytes,
@@ -585,6 +607,7 @@ func newCertRenewCmd(rt *appRuntime) *cobra.Command {
 	cmd.Flags().BoolVar(&revokeOld, "revoke-old", false, "Revoke previous certificate with reason 'superseded'")
 	cmd.Flags().StringVar(&destVault, "dest-vault", "", "Optional destination vault for the renewed certificate")
 	cmd.Flags().BoolVar(&allowRootLeaf, "allow-root-leaf", false, "Allow signing a leaf certificate directly from a Root CA")
+	cmd.Flags().BoolVar(&allowWeakKey, "allow-weak-key", false, "Approve signing a CSR with a weak or non-standard public key")
 	cmd.Flags().StringVar(&outCert, "out-cert", "", "Write renewed certificate PEM to path")
 	cmd.Flags().StringVar(&outKey, "out-key", "", "Write renewed private key PEM (0600) to path")
 	cmd.Flags().StringVar(&outChain, "out-chain", "", "Write full chain PEM to path")

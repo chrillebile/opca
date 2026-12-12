@@ -2,11 +2,14 @@ package ca
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"os"
 	"os/exec"
@@ -448,5 +451,263 @@ func TestGeneratePKCS12Passphrase(t *testing.T) {
 	}
 	if _, _, _, err := pkcs12.DecodeChain(pfx, p1); err != nil {
 		t.Fatalf("pkcs12.DecodeChain: %v", err)
+	}
+}
+
+func TestVerifyCertParentAndIntermediateCRLRevocation(t *testing.T) {
+	now := time.Now().UTC()
+
+	rootRes, err := CreateRootCA(RootParams{
+		CommonName: "CRL Root CA",
+		KeyType:    KeyTypeECDSAP384,
+		TTL:        10 * 365 * 24 * time.Hour,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootKey, err := ParsePrivateKeyPEM(rootRes.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	interRes, err := CreateIntermediateCA(IntermediateParams{
+		CommonName:          "CRL Inter CA",
+		KeyType:             KeyTypeECDSAP256,
+		TTL:                 3 * 365 * 24 * time.Hour,
+		PermittedDNSDomains: []string{".internal"},
+		Now:                 now,
+	}, rootRes.Certificate, rootKey, rootRes.ChainPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interKey, err := ParsePrivateKeyPEM(interRes.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sans, _ := ParseSANs([]string{"dns:svc.internal"})
+	leafRes, err := IssueLeafCert(LeafParams{
+		CommonName: "svc.internal",
+		Profile:    ProfileServer,
+		SANs:       sans,
+		TTL:        90 * 24 * time.Hour,
+		Now:        now,
+	}, interRes.Certificate, interKey, interRes.ChainPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty Root CRL + empty Inter CRL -> valid
+	emptyRootCRL, _, err := CreateCRL(rootRes.Certificate, rootKey, big.NewInt(1), nil, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyInterCRL, _, err := CreateCRL(interRes.Certificate, interKey, big.NewInt(1), nil, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyCertWithCRLs(leafRes.CertPEM, interRes.ChainPEM, [][]byte{emptyInterCRL, emptyRootCRL}, "svc.internal", now); err != nil {
+		t.Fatalf("expected active chain with clean CRLs to verify: %v", err)
+	}
+
+	// Root CRL entry with same serial as leaf (issued by Intermediate, not Root) must NOT revoke leaf.
+	rootLeafSerialCollisionCRL, _, err := CreateCRL(rootRes.Certificate, rootKey, big.NewInt(2), []x509.RevocationListEntry{
+		{
+			SerialNumber:   leafRes.Certificate.SerialNumber,
+			RevocationTime: now,
+			ReasonCode:     1,
+		},
+	}, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyCertWithCRLs(leafRes.CertPEM, interRes.ChainPEM, [][]byte{emptyInterCRL, rootLeafSerialCollisionCRL}, "svc.internal", now); err != nil {
+		t.Fatalf("Root CRL entry matching leaf serial must not revoke leaf issued by Intermediate CA: %v", err)
+	}
+
+	// Root CRL revoking Intermediate CA must reject leaf via VerifyCert (single parent CRL),
+	// concatenated PEM CRLs, and VerifyCertWithCRLs.
+	revokedInterCRL, _, err := CreateCRL(rootRes.Certificate, rootKey, big.NewInt(2), []x509.RevocationListEntry{
+		{
+			SerialNumber:   interRes.Certificate.SerialNumber,
+			RevocationTime: now,
+			ReasonCode:     2,
+		},
+	}, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyCert(leafRes.CertPEM, interRes.ChainPEM, revokedInterCRL, "svc.internal", now); err == nil {
+		t.Fatal("expected VerifyCert with Root CRL revoking intermediate CA to fail")
+	} else if !strings.Contains(err.Error(), "intermediate CA") {
+		t.Fatalf("expected intermediate CA revocation error, got: %v", err)
+	}
+	concatCRLs := append(append([]byte{}, emptyInterCRL...), revokedInterCRL...)
+	if _, err := VerifyCert(leafRes.CertPEM, interRes.ChainPEM, concatCRLs, "svc.internal", now); err == nil {
+		t.Fatal("expected VerifyCert with concatenated CRLs revoking intermediate CA to fail")
+	}
+	if _, err := VerifyCertWithCRLs(leafRes.CertPEM, interRes.ChainPEM, [][]byte{emptyInterCRL, revokedInterCRL}, "svc.internal", now); err == nil {
+		t.Fatal("expected VerifyCertWithCRLs to fail when intermediate CA is revoked in root CRL")
+	}
+
+	// Unrelated CRL signed by another CA must fail signature check
+	otherRoot, err := CreateRootCA(RootParams{CommonName: "Rogue Root", TTL: 365 * 24 * time.Hour, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey, _ := ParsePrivateKeyPEM(otherRoot.KeyPEM)
+	rogueCRL, _, err := CreateCRL(otherRoot.Certificate, otherKey, big.NewInt(1), nil, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyCertWithCRLs(leafRes.CertPEM, interRes.ChainPEM, [][]byte{rogueCRL}, "svc.internal", now); err == nil {
+		t.Fatal("expected unrelated CRL signature check to fail")
+	}
+}
+
+func TestSignCSRWeakKeyRequiresApproval(t *testing.T) {
+	now := time.Now().UTC()
+	rootRes, err := CreateRootCA(RootParams{CommonName: "WeakKey Root", TTL: 365 * 24 * time.Hour, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootKey, _ := ParsePrivateKeyPEM(rootRes.KeyPEM)
+
+	// 1024-bit RSA CSR
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaCSRDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: "weak-rsa.internal"},
+		DNSNames: []string{"weak-rsa.internal"},
+	}, weakRSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaCSRPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: rsaCSRDER})
+
+	if warn, err := CheckCSRPublicKeyStrength(rsaCSRPEM); err != nil || !strings.Contains(warn, "1024 bits") {
+		t.Fatalf("expected 1024-bit RSA warning, got warn=%q err=%v", warn, err)
+	}
+	if _, err := SignCSR(CSRParams{Profile: ProfileServer, TTL: 30 * 24 * time.Hour, Now: now}, rsaCSRPEM, rootRes.Certificate, rootKey, rootRes.ChainPEM); err == nil {
+		t.Fatal("expected SignCSR without AllowWeakKey to require approval for 1024-bit RSA")
+	} else {
+		var wk *WeakKeyError
+		if !errors.As(err, &wk) {
+			t.Fatalf("expected *WeakKeyError, got %T: %v", err, err)
+		}
+	}
+	if res, err := SignCSR(CSRParams{Profile: ProfileServer, TTL: 30 * 24 * time.Hour, AllowWeakKey: true, Now: now}, rsaCSRPEM, rootRes.Certificate, rootKey, rootRes.ChainPEM); err != nil || res == nil {
+		t.Fatalf("expected SignCSR with AllowWeakKey=true to succeed, got err=%v", err)
+	}
+
+	// ECDSA P-224 CSR
+	weakEC, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecCSRDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: "weak-ec.internal"},
+		DNSNames: []string{"weak-ec.internal"},
+	}, weakEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecCSRPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: ecCSRDER})
+	if warn, err := CheckCSRPublicKeyStrength(ecCSRPEM); err != nil || !strings.Contains(warn, "P-224") {
+		t.Fatalf("expected P-224 warning, got warn=%q err=%v", warn, err)
+	}
+	if _, err := SignCSR(CSRParams{Profile: ProfileServer, TTL: 30 * 24 * time.Hour, Now: now}, ecCSRPEM, rootRes.Certificate, rootKey, rootRes.ChainPEM); err == nil {
+		t.Fatal("expected SignCSR without AllowWeakKey to require approval for P-224")
+	}
+	if res, err := SignCSR(CSRParams{Profile: ProfileServer, TTL: 30 * 24 * time.Hour, AllowWeakKey: true, Now: now}, ecCSRPEM, rootRes.Certificate, rootKey, rootRes.ChainPEM); err != nil || res == nil {
+		t.Fatalf("expected SignCSR with AllowWeakKey=true for P-224 to succeed, got err=%v", err)
+	}
+}
+
+func TestValidateNameConstraintsWildcardExcluded(t *testing.T) {
+	now := time.Now().UTC()
+	rootRes, err := CreateRootCA(RootParams{CommonName: "NC Root", TTL: 10 * 365 * 24 * time.Hour, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootKey, _ := ParsePrivateKeyPEM(rootRes.KeyPEM)
+
+	// 1. CA with PermittedDNSDomains [".internal"] and ExcludedDNSDomains ["admin.internal"]
+	interAdmin, err := CreateIntermediateCA(IntermediateParams{
+		CommonName:          "NC Inter Admin Excluded",
+		TTL:                 3 * 365 * 24 * time.Hour,
+		PermittedDNSDomains: []string{".internal"},
+		ExcludedDNSDomains:  []string{"admin.internal"},
+		Now:                 now,
+	}, rootRes.Certificate, rootKey, rootRes.ChainPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interAdminKey, _ := ParsePrivateKeyPEM(interAdmin.KeyPEM)
+
+	// *.internal covers admin.internal -> rejected; *.admin.internal -> rejected; *.apps.internal -> allowed
+	for _, rejected := range []string{"*.internal", "*.admin.internal"} {
+		sans, _ := ParseSANs([]string{"dns:" + rejected})
+		if err := ValidateNameConstraints(sans, []*x509.Certificate{interAdmin.Certificate, rootRes.Certificate}); err == nil {
+			t.Fatalf("expected ValidateNameConstraints to reject %q when admin.internal is excluded", rejected)
+		}
+		csrKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+		csrDER, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+			Subject:  pkix.Name{CommonName: rejected},
+			DNSNames: []string{rejected},
+		}, csrKey)
+		csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+		if _, err := SignCSR(CSRParams{Profile: ProfileServer, TTL: 30 * 24 * time.Hour, Now: now}, csrPEM, interAdmin.Certificate, interAdminKey, interAdmin.ChainPEM); err == nil {
+			t.Fatalf("expected SignCSR to reject %q when admin.internal is excluded", rejected)
+		}
+	}
+	appsSAN, _ := ParseSANs([]string{"dns:*.apps.internal"})
+	if err := ValidateNameConstraints(appsSAN, []*x509.Certificate{interAdmin.Certificate, rootRes.Certificate}); err != nil {
+		t.Fatalf("expected *.apps.internal to be allowed: %v", err)
+	}
+	csrKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	appsCSRDER, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: "*.apps.internal"},
+		DNSNames: []string{"*.apps.internal"},
+	}, csrKey)
+	if _, err := SignCSR(CSRParams{Profile: ProfileServer, TTL: 30 * 24 * time.Hour, Now: now}, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: appsCSRDER}), interAdmin.Certificate, interAdminKey, interAdmin.ChainPEM); err != nil {
+		t.Fatalf("expected SignCSR to allow *.apps.internal: %v", err)
+	}
+
+	// 2. Deeper excluded subdomain ("secret.admin.internal"): *.internal is allowed, *.admin.internal is rejected
+	interDeep, err := CreateIntermediateCA(IntermediateParams{
+		CommonName:          "NC Inter Deep Excluded",
+		TTL:                 3 * 365 * 24 * time.Hour,
+		PermittedDNSDomains: []string{".internal"},
+		ExcludedDNSDomains:  []string{"secret.admin.internal"},
+		Now:                 now,
+	}, rootRes.Certificate, rootKey, rootRes.ChainPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	starInternal, _ := ParseSANs([]string{"dns:*.internal"})
+	if err := ValidateNameConstraints(starInternal, []*x509.Certificate{interDeep.Certificate, rootRes.Certificate}); err != nil {
+		t.Fatalf("expected *.internal to be allowed when only secret.admin.internal is excluded: %v", err)
+	}
+	starAdmin, _ := ParseSANs([]string{"dns:*.admin.internal"})
+	if err := ValidateNameConstraints(starAdmin, []*x509.Certificate{interDeep.Certificate, rootRes.Certificate}); err == nil {
+		t.Fatal("expected *.admin.internal to be rejected when secret.admin.internal is excluded")
+	}
+
+	// 3. No ExcludedDNSDomains: *.internal is allowed
+	interPermOnly, err := CreateIntermediateCA(IntermediateParams{
+		CommonName:          "NC Inter Permitted Only",
+		TTL:                 3 * 365 * 24 * time.Hour,
+		PermittedDNSDomains: []string{".internal"},
+		Now:                 now,
+	}, rootRes.Certificate, rootKey, rootRes.ChainPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateNameConstraints(starInternal, []*x509.Certificate{interPermOnly.Certificate, rootRes.Certificate}); err != nil {
+		t.Fatalf("expected *.internal to be allowed with no excluded domains: %v", err)
 	}
 }

@@ -1,6 +1,9 @@
 package sshca
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -305,5 +308,59 @@ func TestSourceAddressValidationAndSafeSnippet(t *testing.T) {
 		if !strings.Contains(clientCfg, want) {
 			t.Fatalf("FormatSSHClientConfig missing %q in:\n%s", want, clientCfg)
 		}
+	}
+}
+
+func TestSignSSHPublicKeyWeakKeyRequiresApproval(t *testing.T) {
+	caKey, err := GenerateKey(KeyTypeEd25519, "opca:user:test-user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caSigner, err := ParsePrivateKeyPEM(caKey.PrivateKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Generate a 1024-bit RSA SSH key
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(&weakRSA.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubLine := ssh.MarshalAuthorizedKey(sshPub)
+
+	if warn, err := CheckPublicKeyBytesStrength(pubLine); err != nil || !strings.Contains(warn, "1024 bits") {
+		t.Fatalf("expected 1024-bit RSA SSH warning, got warn=%q err=%v", warn, err)
+	}
+
+	if _, err := SignPublicKey(SignParams{
+		PublicKey:  sshPub,
+		KeyID:      "legacy@corp",
+		Principals: []string{"legacy"},
+	}, caSigner, RoleUser); err == nil {
+		t.Fatal("expected SignPublicKey without AllowWeakKey to require approval for 1024-bit RSA")
+	} else {
+		var wk *WeakKeyError
+		if !errors.As(err, &wk) {
+			t.Fatalf("expected *WeakKeyError, got %T: %v", err, err)
+		}
+	}
+
+	signed, err := SignPublicKey(SignParams{
+		PublicKey:    sshPub,
+		KeyID:        "legacy@corp",
+		Principals:   []string{"legacy"},
+		AllowWeakKey: true,
+	}, caSigner, RoleUser)
+	if err != nil || signed == nil {
+		t.Fatalf("expected SignPublicKey with AllowWeakKey=true to succeed, got err=%v", err)
+	}
+
+	// Already-signed *ssh.Certificate must not trigger a weak-key warning before SignPublicKey's cert rejection.
+	if warn := CheckPublicKeyStrength(signed.Certificate); warn != "" {
+		t.Fatalf("expected empty warning for *ssh.Certificate, got %q", warn)
 	}
 }

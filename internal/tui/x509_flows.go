@@ -435,6 +435,14 @@ func (a *app) flowX509SignCSR(ctx context.Context) (bool, error) {
 	if err != nil {
 		return true, err
 	}
+	weakWarn, err := ca.CheckCSRPublicKeyStrength(csrBytes)
+	if err != nil {
+		return true, err
+	}
+	allowWeakKey, ok, err := a.confirmWeakKeyIfNeeded(ctx, weakWarn)
+	if err != nil || !ok {
+		return true, err
+	}
 	prof, _ := ca.ParseProfile(profile)
 	ttl, _ := ca.ParseTTL(ttlStr)
 	hasOverride := strings.TrimSpace(sansRaw) != ""
@@ -449,6 +457,7 @@ func (a *app) flowX509SignCSR(ctx context.Context) (bool, error) {
 	res, err := a.svc.SignCSR(ctx, service.SignCSRRequest{
 		Vault:          a.caVault(),
 		AllowRootLeaf:  allowRootLeaf,
+		AllowWeakKey:   allowWeakKey,
 		CAName:         caRec.Name,
 		CSRPEM:         csrBytes,
 		Profile:        prof,
@@ -865,11 +874,12 @@ func (a *app) flowX509Verify(ctx context.Context) (bool, error) {
 		return true, err
 	}
 	res, err := a.svc.VerifyX509Cert(ctx, service.VerifyCertRequest{
-		Vault:    caVault,
-		CAName:   picked.Name,
-		CertPEM:  pemBytes,
-		DNSName:  dnsName,
-		CheckCRL: checkCRL,
+		Vault:     caVault,
+		RootVault: a.rootVault(),
+		CAName:    picked.Name,
+		CertPEM:   pemBytes,
+		DNSName:   dnsName,
+		CheckCRL:  checkCRL,
 	})
 	if err != nil {
 		return true, err
@@ -950,6 +960,25 @@ func (a *app) confirmRootLeafIfNeeded(ctx context.Context, caRec *store.X509CARe
 			huh.NewConfirm().
 				Title(fmt.Sprintf("CA %q is a Root CA. Sign a leaf certificate directly from it?", caRec.Name)).
 				Description("Intermediate CAs are recommended for leaf issuance.").
+				Value(&proceed),
+		),
+	))
+	if err != nil || aborted || !proceed {
+		return false, false, err
+	}
+	return true, true, nil
+}
+
+func (a *app) confirmWeakKeyIfNeeded(ctx context.Context, warning string) (bool, bool, error) {
+	if warning == "" {
+		return false, true, nil
+	}
+	proceed := false
+	aborted, err := a.runForm(ctx, a.newForm(
+		huh.NewGroup(
+			huh.NewConfirm().
+				Title("Weak public key detected. Approve and sign anyway?").
+				Description(warning).
 				Value(&proceed),
 		),
 	))

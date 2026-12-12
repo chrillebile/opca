@@ -68,6 +68,7 @@ type SignParams struct {
 	NoDefaultExtensions bool
 	ForceCommand        string
 	SourceAddress       []string
+	AllowWeakKey        bool
 	Now                 time.Time
 }
 
@@ -92,6 +93,9 @@ func SignPublicKey(params SignParams, caSigner ssh.Signer, caRole Role) (*Signed
 	}
 	if _, isCert := params.PublicKey.(*ssh.Certificate); isCert {
 		return nil, fmt.Errorf("input key is already an SSH certificate; provide the raw public key")
+	}
+	if warn := CheckPublicKeyStrength(params.PublicKey); warn != "" && !params.AllowWeakKey {
+		return nil, &WeakKeyError{Warning: warn}
 	}
 
 	role := params.Role

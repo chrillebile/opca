@@ -1,6 +1,8 @@
 package onepassword
 
 import (
+	"bytes"
+	"encoding/csv"
 	"fmt"
 	"slices"
 	"strconv"
@@ -183,7 +185,12 @@ func splitCSV(s string) []string {
 	if strings.TrimSpace(s) == "" {
 		return nil
 	}
-	parts := strings.Split(s, ",")
+	r := csv.NewReader(strings.NewReader(s))
+	r.FieldsPerRecord = -1
+	parts, err := r.Read()
+	if err != nil {
+		parts = strings.Split(s, ",")
+	}
 	var out []string
 	for _, p := range parts {
 		if t := strings.TrimSpace(p); t != "" {
@@ -194,7 +201,14 @@ func splitCSV(s string) []string {
 }
 
 func joinCSV(items []string) string {
-	return strings.Join(items, ",")
+	if len(items) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	_ = w.Write(items)
+	w.Flush()
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 func x509CAToCreateParams(vaultID string, rec *store.X509CARecord) sdk.ItemCreateParams {

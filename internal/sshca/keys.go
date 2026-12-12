@@ -115,6 +115,59 @@ func ParsePrivateKeyPEM(pemBytes []byte) (ssh.Signer, error) {
 	return signer, nil
 }
 
+// WeakKeyError indicates that an externally supplied SSH public key is weak or uses
+// a non-standard/deprecated algorithm and requires explicit approval before signing.
+type WeakKeyError struct {
+	Warning string
+}
+
+func (e *WeakKeyError) Error() string {
+	return fmt.Sprintf("weak SSH public key requires approval: %s", e.Warning)
+}
+
+// CheckPublicKeyStrength checks whether an SSH public key uses a strong algorithm and key size
+// (Ed25519, ECDSA P-256/P-384/P-521, or RSA >= 2048 bits). Returns an empty string if strong,
+// or a human-readable warning if weak or non-standard.
+func CheckPublicKeyStrength(pub ssh.PublicKey) string {
+	if pub == nil {
+		return ""
+	}
+	if _, isCert := pub.(*ssh.Certificate); isCert {
+		return ""
+	}
+	switch pub.Type() {
+	case ssh.KeyAlgoED25519, ssh.KeyAlgoSKED25519,
+		ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521, ssh.KeyAlgoSKECDSA256:
+		return ""
+	case ssh.KeyAlgoRSA:
+		cpk, ok := pub.(ssh.CryptoPublicKey)
+		if !ok {
+			return "unable to inspect RSA SSH public key size"
+		}
+		rsaPub, ok := cpk.CryptoPublicKey().(*rsa.PublicKey)
+		if !ok || rsaPub == nil || rsaPub.N == nil {
+			return "unable to inspect RSA SSH public key size"
+		}
+		if rsaPub.N.BitLen() < 2048 {
+			return fmt.Sprintf("weak RSA SSH public key (%d bits; minimum recommended is 2048 bits)", rsaPub.N.BitLen())
+		}
+		return ""
+	case ssh.KeyAlgoDSA:
+		return "deprecated and weak DSA (ssh-dss) SSH public key"
+	default:
+		return fmt.Sprintf("unrecognized or non-standard SSH public key algorithm %q", pub.Type())
+	}
+}
+
+// CheckPublicKeyBytesStrength parses an authorized_keys-formatted SSH public key and checks its strength.
+func CheckPublicKeyBytesStrength(data []byte) (string, error) {
+	pub, _, err := ParsePublicKey(data)
+	if err != nil {
+		return "", err
+	}
+	return CheckPublicKeyStrength(pub), nil
+}
+
 // ParsePublicKey parses an authorized_keys-formatted SSH public key line.
 func ParsePublicKey(data []byte) (ssh.PublicKey, string, error) {
 	pub, comment, _, _, err := ssh.ParseAuthorizedKey(data)

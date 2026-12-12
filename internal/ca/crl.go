@@ -102,22 +102,54 @@ func CreateCRL(
 
 // ParseCRLPEM parses a PEM- or DER-encoded X.509 CRL.
 func ParseCRLPEM(data []byte) (*x509.RevocationList, error) {
-	der := data
-	if block, _ := pem.Decode(data); block != nil {
+	crls, err := ParseCRLsPEM(data)
+	if err != nil {
+		return nil, err
+	}
+	return crls[0], nil
+}
+
+// ParseCRLsPEM parses one or more PEM-encoded (or a single DER-encoded) X.509 CRLs.
+func ParseCRLsPEM(data []byte) ([]*x509.RevocationList, error) {
+	var crls []*x509.RevocationList
+	rest := data
+	for {
+		block, next := pem.Decode(rest)
+		if block == nil {
+			break
+		}
 		if block.Type != "X509 CRL" {
 			return nil, fmt.Errorf("unexpected PEM block type %q (expected X509 CRL)", block.Type)
 		}
-		der = block.Bytes
+		crl, err := x509.ParseRevocationList(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse CRL: %w", err)
+		}
+		crls = append(crls, crl)
+		rest = next
 	}
-	crl, err := x509.ParseRevocationList(der)
+	if len(crls) > 0 {
+		return crls, nil
+	}
+	crl, err := x509.ParseRevocationList(data)
 	if err != nil {
 		return nil, fmt.Errorf("parse CRL: %w", err)
 	}
-	return crl, nil
+	return []*x509.RevocationList{crl}, nil
 }
 
 // VerifyCert verifies a leaf certificate against the provided CA chain and optional CRL and DNS name.
 func VerifyCert(leafPEM, chainPEM, crlPEM []byte, dnsName string, now time.Time) ([][]*x509.Certificate, error) {
+	var crlPEMs [][]byte
+	if len(crlPEM) > 0 {
+		crlPEMs = [][]byte{crlPEM}
+	}
+	return VerifyCertWithCRLs(leafPEM, chainPEM, crlPEMs, dnsName, now)
+}
+
+// VerifyCertWithCRLs verifies a leaf certificate against the provided CA chain, zero or more CRLs
+// (each matching a CA certificate in the verified chain, including parent/root CRLs), and DNS name.
+func VerifyCertWithCRLs(leafPEM, chainPEM []byte, crlPEMs [][]byte, dnsName string, now time.Time) ([][]*x509.Certificate, error) {
 	leaf, err := ParseCertPEM(leafPEM)
 	if err != nil {
 		return nil, err
@@ -151,32 +183,72 @@ func VerifyCert(leafPEM, chainPEM, crlPEM []byte, dnsName string, now time.Time)
 		return nil, fmt.Errorf("certificate verification failed: %w", err)
 	}
 
-	if len(crlPEM) > 0 {
-		crl, err := ParseCRLPEM(crlPEM)
+	var crls []*x509.RevocationList
+	for _, raw := range crlPEMs {
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		parsed, err := ParseCRLsPEM(raw)
 		if err != nil {
 			return nil, err
 		}
-		// Find issuing CA in the verified chain (element [0] is leaf, [1] is direct issuer).
-		var issuer *x509.Certificate
-		if len(chains) > 0 && len(chains[0]) > 1 {
-			issuer = chains[0][1]
-		} else if len(chainCerts) > 0 {
-			issuer = chainCerts[0]
+		crls = append(crls, parsed...)
+	}
+	if len(crls) == 0 {
+		return chains, nil
+	}
+
+	var validChains [][]*x509.Certificate
+	var firstErr error
+	for _, chain := range chains {
+		if err := verifyChainAgainstCRLs(chain, crls, now); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
-		if issuer != nil {
-			if err := crl.CheckSignatureFrom(issuer); err != nil {
-				return nil, fmt.Errorf("CRL signature check failed against issuer %q: %w", issuer.Subject.CommonName, err)
+		validChains = append(validChains, chain)
+	}
+	if len(validChains) > 0 {
+		return validChains, nil
+	}
+	return nil, firstErr
+}
+
+func verifyChainAgainstCRLs(chain []*x509.Certificate, crls []*x509.RevocationList, now time.Time) error {
+	for _, crl := range crls {
+		issuerIdx := -1
+		if len(chain) == 1 {
+			if crl.CheckSignatureFrom(chain[0]) == nil {
+				issuerIdx = 0
+			}
+		} else {
+			for j := 1; j < len(chain); j++ {
+				if crl.CheckSignatureFrom(chain[j]) == nil {
+					issuerIdx = j
+					break
+				}
 			}
 		}
-		if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate) {
-			return nil, fmt.Errorf("CRL expired at %s (verification time %s)", crl.NextUpdate.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+		if issuerIdx == -1 {
+			return fmt.Errorf("CRL signature check failed against any CA in verified chain")
 		}
+		if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate) {
+			return fmt.Errorf("CRL expired at %s (verification time %s)", crl.NextUpdate.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+		}
+
+		// Check only the certificate directly issued by this CRL's signer (chain[issuerIdx-1]).
+		// Checking lower certificates against an ancestor CRL would collide if two issuers reuse serial numbers.
+		subjectIdx := max(issuerIdx-1, 0)
+		subject := chain[subjectIdx]
 		for _, entry := range crl.RevokedCertificateEntries {
-			if entry.SerialNumber != nil && entry.SerialNumber.Cmp(leaf.SerialNumber) == 0 {
-				return nil, fmt.Errorf("certificate serial %s was revoked at %s (reason code %d)", FormatSerial(leaf.SerialNumber), entry.RevocationTime.UTC().Format(time.RFC3339), entry.ReasonCode)
+			if entry.SerialNumber != nil && entry.SerialNumber.Cmp(subject.SerialNumber) == 0 {
+				if subjectIdx == 0 {
+					return fmt.Errorf("certificate serial %s was revoked at %s (reason code %d)", FormatSerial(subject.SerialNumber), entry.RevocationTime.UTC().Format(time.RFC3339), entry.ReasonCode)
+				}
+				return fmt.Errorf("intermediate CA %q (serial %s) was revoked at %s (reason code %d)", subject.Subject.CommonName, FormatSerial(subject.SerialNumber), entry.RevocationTime.UTC().Format(time.RFC3339), entry.ReasonCode)
 			}
 		}
 	}
-
-	return chains, nil
+	return nil
 }

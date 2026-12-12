@@ -21,16 +21,22 @@ import (
 	"github.com/chrillebile/opca/internal/store"
 	"github.com/chrillebile/opca/internal/store/memory"
 	"github.com/chrillebile/opca/internal/tui"
+	"golang.org/x/crypto/ssh"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
 
 func runCLI(t *testing.T, st store.Store, cfgPath string, isTTY bool, runTUI func(context.Context, *service.Service, *config.Config, string, tui.Options) error, args ...string) (string, error) {
+	out, _, err := runCLIWithIO(t, st, cfgPath, "", isTTY, runTUI, args...)
+	return out, err
+}
+
+func runCLIWithIO(t *testing.T, st store.Store, cfgPath, stdin string, isTTY bool, runTUI func(context.Context, *service.Service, *config.Config, string, tui.Options) error, args ...string) (string, string, error) {
 	t.Helper()
 	var out bytes.Buffer
 	var errOut bytes.Buffer
 	cmd := NewRootCmd(Deps{
 		Version: "test",
-		In:      strings.NewReader(""),
+		In:      strings.NewReader(stdin),
 		Out:     &out,
 		Err:     &errOut,
 		StoreFactory: func(context.Context, *config.Config, GlobalFlags) (store.Store, error) {
@@ -42,7 +48,7 @@ func runCLI(t *testing.T, st store.Store, cfgPath string, isTTY bool, runTUI fun
 	fullArgs := append([]string{"--config", cfgPath}, args...)
 	cmd.SetArgs(fullArgs)
 	err := cmd.Execute()
-	return out.String(), err
+	return out.String(), errOut.String(), err
 }
 
 func TestCLIEndToEndX509AndSSH(t *testing.T) {
@@ -646,5 +652,151 @@ func TestCLIWorkflowDeltas(t *testing.T) {
 	pruneOut, err := runCLI(t, mem, cfgPath, false, nil, "prune", "--older-than", "30d")
 	if err != nil || !strings.Contains(pruneOut, "Archived 1 item(s)") {
 		t.Fatalf("prune: out=%q err=%v", pruneOut, err)
+	}
+}
+
+func TestCLIWeakKeyApprovalAndRevokedCAVerify(t *testing.T) {
+	mem := memory.New("PKI-Root", "PKI-Intermediate", "SSH-CA")
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+
+	if _, err := runCLI(t, mem, cfgPath, false, nil,
+		"config", "set",
+		"--auth", "service-account",
+		"--vault", "PKI-Intermediate",
+		"--root-vault", "PKI-Root",
+		"--ca-vault", "PKI-Intermediate",
+		"--ssh-vault", "SSH-CA",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "ca", "init", "home-root", "--ttl", "10y"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "ca", "intermediate", "home-inter", "--issuer", "home-root", "--ttl", "3y"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "ssh", "ca", "init", "eng-user", "--role", "user"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Weak 1024-bit RSA CSR and SSH public key
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: "weak-cli.internal"},
+		DNSNames: []string{"weak-cli.internal"},
+	}, weakKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakCSRPath := filepath.Join(tmpDir, "weak.csr")
+	if err := os.WriteFile(weakCSRPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(&weakKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakPubPath := filepath.Join(tmpDir, "weak_id.pub")
+	if err := os.WriteFile(weakPubPath, ssh.MarshalAuthorizedKey(sshPub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-interactive without --allow-weak-key fails with warning
+	_, errOut, err := runCLIWithIO(t, mem, cfgPath, "", false, nil, "cert", "sign", "--ca", "home-inter", "--csr", weakCSRPath)
+	if err == nil || !strings.Contains(errOut, "warning:") || !strings.Contains(err.Error(), "--allow-weak-key") {
+		t.Fatalf("expected non-interactive cert sign weak key to warn and require approval: err=%v stderr=%q", err, errOut)
+	}
+	// Interactive TTY declining fails
+	_, errOut, err = runCLIWithIO(t, mem, cfgPath, "n\n", true, nil, "cert", "sign", "--ca", "home-inter", "--csr", weakCSRPath)
+	if err == nil || !strings.Contains(errOut, "Approve and continue") {
+		t.Fatalf("expected interactive 'n' to abort: err=%v stderr=%q", err, errOut)
+	}
+	// Interactive TTY approving succeeds
+	certOut, errOut, err := runCLIWithIO(t, mem, cfgPath, "y\n", true, nil, "cert", "sign", "--ca", "home-inter", "--csr", weakCSRPath)
+	if err != nil || !strings.Contains(certOut, "BEGIN CERTIFICATE") || !strings.Contains(errOut, "warning:") {
+		t.Fatalf("expected interactive 'y' to approve and sign: err=%v stderr=%q out=%q", err, errOut, certOut)
+	}
+	// Non-interactive with --allow-weak-key succeeds and warns
+	signedJSON, errOut, err := runCLIWithIO(t, mem, cfgPath, "", false, nil, "--json", "cert", "sign", "--ca", "home-inter", "--csr", weakCSRPath, "--allow-weak-key")
+	if err != nil || !strings.Contains(errOut, "warning:") {
+		t.Fatalf("expected --allow-weak-key cert sign to succeed with warning: err=%v stderr=%q", err, errOut)
+	}
+	var weakSigned service.X509CertResult
+	if err := json.Unmarshal([]byte(signedJSON), &weakSigned); err != nil {
+		t.Fatalf("unmarshal weak signed JSON: %v", err)
+	}
+	// Renew with weak --csr follows same approval gate
+	_, errOut, err = runCLIWithIO(t, mem, cfgPath, "", false, nil, "cert", "renew", weakSigned.Record.Serial, "--csr", weakCSRPath)
+	if err == nil || !strings.Contains(errOut, "warning:") {
+		t.Fatalf("expected cert renew --csr weak key without approval to fail: err=%v stderr=%q", err, errOut)
+	}
+	_, errOut, err = runCLIWithIO(t, mem, cfgPath, "", false, nil, "cert", "renew", weakSigned.Record.Serial, "--csr", weakCSRPath, "--allow-weak-key")
+	if err != nil || !strings.Contains(errOut, "warning:") {
+		t.Fatalf("expected cert renew --csr --allow-weak-key to succeed: err=%v stderr=%q", err, errOut)
+	}
+
+	// SSH sign weak key approval checks
+	_, errOut, err = runCLIWithIO(t, mem, cfgPath, "", false, nil, "ssh", "sign", "--ca", "eng-user", "--pub-key", weakPubPath, "--principals", "alice")
+	if err == nil || !strings.Contains(errOut, "warning:") || !strings.Contains(err.Error(), "--allow-weak-key") {
+		t.Fatalf("expected non-interactive ssh sign weak key to warn and require approval: err=%v stderr=%q", err, errOut)
+	}
+	_, errOut, err = runCLIWithIO(t, mem, cfgPath, "y\n", true, nil, "ssh", "sign", "--ca", "eng-user", "--pub-key", weakPubPath, "--principals", "alice")
+	if err != nil || !strings.Contains(errOut, "warning:") {
+		t.Fatalf("expected interactive 'y' ssh sign to succeed: err=%v stderr=%q", err, errOut)
+	}
+	_, errOut, err = runCLIWithIO(t, mem, cfgPath, "", false, nil, "ssh", "sign", "--ca", "eng-user", "--pub-key", weakPubPath, "--principals", "alice", "--allow-weak-key")
+	if err != nil || !strings.Contains(errOut, "warning:") {
+		t.Fatalf("expected --allow-weak-key ssh sign to succeed: err=%v stderr=%q", err, errOut)
+	}
+
+	// SSH login weak key approval checks
+	loginOutPath := filepath.Join(tmpDir, "weak_login-cert.pub")
+	if err := config.Save(cfgPath, &config.Config{
+		AuthMode:  "service-account",
+		Vault:     "PKI-Intermediate",
+		RootVault: "PKI-Root",
+		CAVault:   "PKI-Intermediate",
+		SSHVault:  "SSH-CA",
+		SSHProfiles: map[string]config.SSHProfile{
+			"legacy": {
+				CA:         "eng-user",
+				PubKey:     weakPubPath,
+				Principals: []string{"alice"},
+				TTL:        "1h",
+				Out:        loginOutPath,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, errOut, err = runCLIWithIO(t, mem, cfgPath, "", false, nil, "ssh", "login", "legacy")
+	if err == nil || !strings.Contains(errOut, "warning:") || !strings.Contains(err.Error(), "--allow-weak-key") {
+		t.Fatalf("expected non-interactive ssh login weak key to warn and require approval: err=%v stderr=%q", err, errOut)
+	}
+	_, errOut, err = runCLIWithIO(t, mem, cfgPath, "", false, nil, "ssh", "login", "legacy", "--allow-weak-key")
+	if err != nil || !strings.Contains(errOut, "warning:") {
+		t.Fatalf("expected --allow-weak-key ssh login to succeed: err=%v stderr=%q", err, errOut)
+	}
+
+	// Verify --check-crl fails once Intermediate CA is revoked
+	leafPath := filepath.Join(tmpDir, "leaf.crt.pem")
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "cert", "issue", "--ca", "home-inter", "--cn", "svc.internal", "--san", "dns:svc.internal", "--out-cert", leafPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "crl", "generate", "--ca", "home-inter"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "verify", "--ca", "home-inter", "--cert", leafPath, "--dns", "svc.internal", "--check-crl"); err != nil {
+		t.Fatalf("expected verify --check-crl before CA revocation to pass: %v", err)
+	}
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "ca", "revoke", "home-inter", "--reason", "ca-compromise", "--update-crl"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "verify", "--ca", "home-inter", "--cert", leafPath, "--dns", "svc.internal", "--check-crl"); err == nil {
+		t.Fatal("expected verify --check-crl after Intermediate CA revocation to fail")
 	}
 }
