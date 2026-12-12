@@ -10,7 +10,7 @@ import (
 	"github.com/chrillebile/opca/internal/cli"
 )
 
-var version = "v0.1.0" // x-release-please-version
+var version = "v0.2.0" // x-release-please-version
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
