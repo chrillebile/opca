@@ -220,6 +220,14 @@ func (a *app) flowSSHSign(ctx context.Context) (bool, error) {
 	if err != nil {
 		return true, err
 	}
+	weakWarn, err := sshca.CheckPublicKeyBytesStrength(pubBytes)
+	if err != nil {
+		return true, err
+	}
+	allowWeakKey, ok, err := a.confirmWeakKeyIfNeeded(ctx, weakWarn)
+	if err != nil || !ok {
+		return true, err
+	}
 	ttl, _ := ca.ParseTTL(ttlStr)
 
 	res, err := a.svc.SignSSHKey(ctx, service.SignSSHRequest{
@@ -231,6 +239,7 @@ func (a *app) flowSSHSign(ctx context.Context) (bool, error) {
 		TTL:            ttl,
 		ForceCommand:   forceCmd,
 		SourceAddress:  parseCommaList(sourceCIDRs),
+		AllowWeakKey:   allowWeakKey,
 	})
 	if err != nil {
 		return true, err

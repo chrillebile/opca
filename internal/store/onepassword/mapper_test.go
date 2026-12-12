@@ -339,3 +339,34 @@ func TestCARevocationAndDestReplacementMapping(t *testing.T) {
 		t.Fatalf("expected p12_passphrase cleared when replaced without passphrase, got %q", gotCleared.PKCS12Passphrase)
 	}
 }
+
+func TestCSVSANInjectionRoundTrip(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	commaURI := "uri:https://app.internal/cb?a=1,dns:injected.internal"
+	certParams := x509CertToCreateParams("v2", &store.X509CertRecord{
+		CommonName: "app.internal",
+		SANs:       []string{commaURI, "dns:app.internal"},
+		Profile:    "server",
+		CAName:     "inter",
+		Serial:     "feedface",
+		Status:     store.StatusActive,
+		CertPEM:    []byte("CERT"),
+		CreatedAt:  now,
+	})
+	got := itemToX509Cert("PKI", sdk.Item{
+		ID:      "i-csv",
+		VaultID: "v2",
+		Title:   certParams.Title,
+		Fields:  certParams.Fields,
+		Tags:    certParams.Tags,
+	}, false)
+	if len(got.SANs) != 2 || got.SANs[0] != commaURI || got.SANs[1] != "dns:app.internal" {
+		t.Fatalf("CSV round-trip split comma-containing SAN: got %#v", got.SANs)
+	}
+
+	// Backward compatibility with legacy unquoted comma-separated fields
+	legacy := splitCSV("dns:api.internal, ip:10.0.0.1")
+	if len(legacy) != 2 || legacy[0] != "dns:api.internal" || legacy[1] != "ip:10.0.0.1" {
+		t.Fatalf("legacy unquoted CSV split mismatch: got %#v", legacy)
+	}
+}

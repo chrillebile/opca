@@ -65,6 +65,68 @@ func GenerateKey(kt KeyType) (crypto.Signer, error) {
 	}
 }
 
+// WeakKeyError indicates that an externally supplied public key is weak or uses a
+// non-standard algorithm/curve and requires explicit approval before signing.
+type WeakKeyError struct {
+	Warning string
+}
+
+func (e *WeakKeyError) Error() string {
+	return fmt.Sprintf("weak public key requires approval: %s", e.Warning)
+}
+
+// CheckPublicKeyStrength checks whether pub meets recommended cryptographic strength
+// (RSA >= 2048 bits, ECDSA P-256/P-384/P-521, or Ed25519). Returns an empty string if strong,
+// or a human-readable warning message if weak or non-standard.
+func CheckPublicKeyStrength(pub crypto.PublicKey) string {
+	switch k := pub.(type) {
+	case *rsa.PublicKey:
+		bits := 0
+		if k != nil && k.N != nil {
+			bits = k.N.BitLen()
+		}
+		if bits < 2048 {
+			return fmt.Sprintf("weak RSA public key (%d bits; minimum recommended is 2048 bits)", bits)
+		}
+		return ""
+	case *ecdsa.PublicKey:
+		if k == nil || k.Curve == nil {
+			return "invalid or nil ECDSA curve"
+		}
+		switch k.Curve {
+		case elliptic.P256(), elliptic.P384(), elliptic.P521():
+			return ""
+		default:
+			name := "unknown"
+			if params := k.Curve.Params(); params != nil && params.Name != "" {
+				name = params.Name
+			}
+			return fmt.Sprintf("weak or non-standard ECDSA curve %q (recommended: P-256, P-384, or P-521)", name)
+		}
+	case ed25519.PublicKey:
+		if len(k) != ed25519.PublicKeySize {
+			return fmt.Sprintf("invalid Ed25519 public key length (%d bytes)", len(k))
+		}
+		return ""
+	default:
+		return fmt.Sprintf("unrecognized or non-standard public key algorithm %T", pub)
+	}
+}
+
+// CheckCSRPublicKeyStrength parses a PEM-encoded PKCS#10 CSR and checks its public key strength.
+// Returns an empty warning if strong, a warning string if weak/non-standard, or an error if the CSR cannot be parsed.
+func CheckCSRPublicKeyStrength(csrPEM []byte) (string, error) {
+	block, _ := pem.Decode(csrPEM)
+	if block == nil || (block.Type != "CERTIFICATE REQUEST" && block.Type != "NEW CERTIFICATE REQUEST") {
+		return "", fmt.Errorf("failed to decode CSR PEM")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return "", fmt.Errorf("parse CSR: %w", err)
+	}
+	return CheckPublicKeyStrength(csr.PublicKey), nil
+}
+
 // KeyTypeOf infers the KeyType of a public or private key.
 func KeyTypeOf(pub crypto.PublicKey) KeyType {
 	switch k := pub.(type) {

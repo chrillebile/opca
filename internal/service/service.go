@@ -105,6 +105,7 @@ type SignCSRRequest struct {
 	DestItemID            string
 	DestItemTitle         string
 	AllowRootLeaf         bool
+	AllowWeakKey          bool
 	CAName                string
 	CSRPEM                []byte
 	CommonName            string
@@ -123,6 +124,7 @@ type RenewCertRequest struct {
 	Vault            string
 	DestVault        string
 	AllowRootLeaf    bool
+	AllowWeakKey     bool
 	Query            string
 	TTL              time.Duration
 	CSRPEM           []byte
@@ -205,11 +207,12 @@ type GenerateCRLRequest struct {
 }
 
 type VerifyCertRequest struct {
-	Vault    string
-	CAName   string
-	CertPEM  []byte
-	DNSName  string
-	CheckCRL bool
+	Vault     string
+	RootVault string
+	CAName    string
+	CertPEM   []byte
+	DNSName   string
+	CheckCRL  bool
 }
 
 type VerifyCertResult struct {
@@ -533,6 +536,7 @@ func (s *Service) SignCSR(ctx context.Context, req SignCSRRequest) (*X509CertRes
 		TTL:                   req.TTL,
 		CRLDistributionPoints: req.CRLDistributionPoints,
 		OCSPServers:           req.OCSPServers,
+		AllowWeakKey:          req.AllowWeakKey,
 		Now:                   now,
 	}, req.CSRPEM, caCert, caKey, caRec.ChainPEM)
 	if err != nil {
@@ -689,9 +693,26 @@ func (s *Service) RenewX509Cert(ctx context.Context, req RenewCertRequest) (*X50
 	if err != nil {
 		profile = ca.ProfileServer
 	}
-	sans, err := ca.ParseSANs(oldRec.SANs)
-	if err != nil {
-		return nil, err
+	var sans ca.SANSet
+	if len(oldRec.CertPEM) > 0 {
+		if oldCert, pErr := ca.ParseCertPEM(oldRec.CertPEM); pErr == nil {
+			sans = ca.SANSet{
+				DNSNames:       oldCert.DNSNames,
+				IPAddresses:    oldCert.IPAddresses,
+				EmailAddresses: oldCert.EmailAddresses,
+				URIs:           oldCert.URIs,
+			}
+		} else {
+			sans, err = ca.ParseSANs(oldRec.SANs)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		sans, err = ca.ParseSANs(oldRec.SANs)
+		if err != nil {
+			return nil, err
+		}
 	}
 	ttl := req.TTL
 	if ttl <= 0 && !oldRec.NotAfter.IsZero() && !oldRec.NotBefore.IsZero() {
@@ -719,12 +740,13 @@ func (s *Service) RenewX509Cert(ctx context.Context, req RenewCertRequest) (*X50
 			DestItemID:     destItemID,
 			DestItemTitle:  destItemTitle,
 			AllowRootLeaf:  req.AllowRootLeaf,
+			AllowWeakKey:   req.AllowWeakKey,
 			CAName:         oldRec.CAName,
 			CSRPEM:         req.CSRPEM,
 			CommonName:     oldRec.CommonName,
 			Profile:        profile,
 			SANs:           sans,
-			HasSANOverride: len(oldRec.SANs) > 0,
+			HasSANOverride: sans.Count() > 0,
 			TTL:            ttl,
 		})
 	} else {
@@ -944,31 +966,58 @@ func (s *Service) GetCRL(ctx context.Context, vault, caName string) (*store.CRLR
 	return s.Store.GetCRL(ctx, vault, caName)
 }
 
-// VerifyX509Cert validates a certificate PEM against CAName's chain and optionally its latest CRL.
+// VerifyX509Cert validates a certificate PEM against CAName's chain and optionally its latest CRL
+// (as well as ancestor CA revocation status and parent CRLs).
 func (s *Service) VerifyX509Cert(ctx context.Context, req VerifyCertRequest) (*VerifyCertResult, error) {
 	caRec, err := s.GetX509CA(ctx, req.Vault, req.CAName)
 	if err != nil {
 		return nil, err
-	}
-	var crlPEM []byte
-	checkedCRL := false
-	if req.CheckCRL {
-		crlRec, err := s.Store.GetCRL(ctx, req.Vault, caRec.Name)
-		if err != nil {
-			return nil, fmt.Errorf("load CRL for %q: %w", caRec.Name, err)
-		}
-		crlPEM = crlRec.CRLPEM
-		checkedCRL = true
 	}
 
 	cert, err := ca.ParseCertPEM(req.CertPEM)
 	if err != nil {
 		return nil, err
 	}
-	chains, err := ca.VerifyCert(req.CertPEM, caRec.ChainPEM, crlPEM, req.DNSName, s.now())
+
+	var (
+		crlPEMs         [][]byte
+		checkedCRL      bool
+		leafCRLErr      error
+		revokedAncestor *store.X509CARecord
+	)
+	if req.CheckCRL {
+		crlRec, err := s.Store.GetCRL(ctx, req.Vault, caRec.Name)
+		if err != nil {
+			leafCRLErr = err
+		} else {
+			crlPEMs = append(crlPEMs, crlRec.CRLPEM)
+		}
+
+		var ancestorCRLs [][]byte
+		ancestorCRLs, revokedAncestor, err = s.collectAncestorCRLs(ctx, caRec, req.Vault, req.RootVault)
+		if err != nil {
+			return nil, err
+		}
+		crlPEMs = append(crlPEMs, ancestorCRLs...)
+		checkedCRL = true
+	}
+
+	chains, err := ca.VerifyCertWithCRLs(req.CertPEM, caRec.ChainPEM, crlPEMs, req.DNSName, s.now())
 	if err != nil {
 		return nil, err
 	}
+	if req.CheckCRL {
+		if caRec.Status == store.StatusRevoked {
+			return nil, fmt.Errorf("issuing CA %q (serial %s) has been revoked (reason: %s)", caRec.Name, caRec.Serial, caRec.RevocationReason)
+		}
+		if revokedAncestor != nil {
+			return nil, fmt.Errorf("ancestor CA %q (serial %s) has been revoked (reason: %s)", revokedAncestor.Name, revokedAncestor.Serial, revokedAncestor.RevocationReason)
+		}
+		if leafCRLErr != nil {
+			return nil, fmt.Errorf("load CRL for %q: %w", caRec.Name, leafCRLErr)
+		}
+	}
+
 	depth := 0
 	if len(chains) > 0 {
 		depth = len(chains[0])
@@ -981,6 +1030,90 @@ func (s *Service) VerifyX509Cert(ctx context.Context, req VerifyCertRequest) (*V
 		CheckedCRL: checkedCRL,
 		ChainDepth: depth,
 	}, nil
+}
+
+func (s *Service) collectAncestorCRLs(ctx context.Context, startCA *store.X509CARecord, startVault, rootVault string) ([][]byte, *store.X509CARecord, error) {
+	var crlPEMs [][]byte
+	var revokedAncestor *store.X509CARecord
+	visited := map[string]struct{}{
+		strings.ToLower(strings.TrimSpace(startCA.Name)): {},
+	}
+
+	cur := startCA
+	curVault := startVault
+	for strings.TrimSpace(cur.IssuerName) != "" {
+		issuerName := strings.TrimSpace(cur.IssuerName)
+		key := strings.ToLower(issuerName)
+		if _, seen := visited[key]; seen {
+			break
+		}
+		visited[key] = struct{}{}
+
+		candidates := uniqueNonEmptyStrings(cur.IssuerVault, rootVault, curVault)
+		if len(candidates) == 0 {
+			candidates = []string{""}
+		}
+
+		var parentCA *store.X509CARecord
+		var parentVault string
+		for _, v := range candidates {
+			rec, err := s.GetX509CA(ctx, v, issuerName)
+			if err == nil {
+				parentCA = rec
+				parentVault = v
+				break
+			}
+			if !errors.Is(err, store.ErrNotFound) {
+				return nil, nil, fmt.Errorf("load ancestor CA %q from vault %q: %w", issuerName, v, err)
+			}
+		}
+		if parentCA != nil && parentCA.Status == store.StatusRevoked && revokedAncestor == nil {
+			revokedAncestor = parentCA
+		}
+
+		crlVaults := candidates
+		if parentCA != nil {
+			crlVaults = uniqueNonEmptyStrings(parentVault, parentCA.VaultName)
+			if len(crlVaults) == 0 {
+				crlVaults = []string{""}
+			}
+		}
+		for _, v := range crlVaults {
+			crlRec, err := s.Store.GetCRL(ctx, v, issuerName)
+			if err == nil {
+				crlPEMs = append(crlPEMs, crlRec.CRLPEM)
+				break
+			}
+			if !errors.Is(err, store.ErrNotFound) {
+				return nil, nil, fmt.Errorf("load ancestor CRL for %q from vault %q: %w", issuerName, v, err)
+			}
+		}
+
+		if parentCA == nil {
+			break
+		}
+		cur = parentCA
+		curVault = parentVault
+	}
+	return crlPEMs, revokedAncestor, nil
+}
+
+func uniqueNonEmptyStrings(vals ...string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(vals))
+	for _, raw := range vals {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		k := strings.ToLower(t)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, t)
+	}
+	return out
 }
 
 // --- SSH Requests & Results ---
@@ -1012,6 +1145,7 @@ type SignSSHRequest struct {
 	NoDefaultExtensions bool
 	ForceCommand        string
 	SourceAddress       []string
+	AllowWeakKey        bool
 }
 
 type IssueSSHRequest struct {
@@ -1153,6 +1287,7 @@ func (s *Service) SignSSHKey(ctx context.Context, req SignSSHRequest) (*SSHCertR
 		NoDefaultExtensions: req.NoDefaultExtensions,
 		ForceCommand:        req.ForceCommand,
 		SourceAddress:       req.SourceAddress,
+		AllowWeakKey:        req.AllowWeakKey,
 		Now:                 now,
 	}, caSigner, role)
 	if err != nil {

@@ -93,6 +93,7 @@ type CSRParams struct {
 	TTL                   time.Duration
 	CRLDistributionPoints []string
 	OCSPServers           []string
+	AllowWeakKey          bool
 	Now                   time.Time
 }
 
@@ -472,6 +473,9 @@ func SignCSR(params CSRParams, csrPEM []byte, issuerCert *x509.Certificate, issu
 	if err := csr.CheckSignature(); err != nil {
 		return nil, fmt.Errorf("invalid CSR signature: %w", err)
 	}
+	if warn := CheckPublicKeyStrength(csr.PublicKey); warn != "" && !params.AllowWeakKey {
+		return nil, &WeakKeyError{Warning: warn}
+	}
 
 	subj := csr.Subject
 	if strings.TrimSpace(params.CommonName) != "" {
@@ -649,7 +653,7 @@ func checkDomainAgainstConstraints(host string, permitted, excluded []string, ki
 		}
 	}
 	for _, ex := range excluded {
-		if matchDomainConstraint(host, ex) {
+		if matchExcludedDomainConstraint(host, ex) {
 			return fmt.Errorf("%s %q is excluded by Name Constraints on CA %q", kind, host, caCN)
 		}
 	}
@@ -698,6 +702,23 @@ func matchDomainConstraint(domain, constraint string) bool {
 	}
 	host := strings.TrimPrefix(d, "*.")
 	return d == c || host == c || strings.HasSuffix(d, "."+c)
+}
+
+func matchExcludedDomainConstraint(domain, constraint string) bool {
+	if matchDomainConstraint(domain, constraint) {
+		return true
+	}
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	c := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(constraint)), ".")
+	if !strings.HasPrefix(d, "*.") || c == "" || strings.HasPrefix(c, ".") {
+		return false
+	}
+	base := strings.TrimPrefix(d, "*.")
+	if base == "" {
+		return false
+	}
+	prefix, ok := strings.CutSuffix(c, "."+base)
+	return ok && prefix != "" && !strings.Contains(prefix, ".")
 }
 
 func ipInAnyNet(ip net.IP, nets []*net.IPNet) bool {

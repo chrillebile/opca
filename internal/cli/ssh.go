@@ -208,6 +208,7 @@ func newSSHSignCmd(rt *appRuntime) *cobra.Command {
 		forceCommand  string
 		sourceAddress []string
 		destVault     string
+		allowWeakKey  bool
 		out           string
 		force         bool
 	)
@@ -231,6 +232,14 @@ func newSSHSignCmd(rt *appRuntime) *cobra.Command {
 				return err
 			}
 			_ = from1P
+			weakWarn, err := sshca.CheckPublicKeyBytesStrength(pubBytes)
+			if err != nil {
+				return err
+			}
+			approvedWeakKey, err := rt.confirmWeakKeyApproval(weakWarn, allowWeakKey)
+			if err != nil {
+				return err
+			}
 			var ttl time.Duration
 			if ttlStr != "" {
 				ttl, err = ca.ParseTTL(ttlStr)
@@ -251,6 +260,7 @@ func newSSHSignCmd(rt *appRuntime) *cobra.Command {
 				NoDefaultExtensions: noDefaultExt,
 				ForceCommand:        forceCommand,
 				SourceAddress:       sourceAddress,
+				AllowWeakKey:        approvedWeakKey,
 			})
 			if err != nil {
 				return err
@@ -286,6 +296,7 @@ func newSSHSignCmd(rt *appRuntime) *cobra.Command {
 	cmd.Flags().StringVar(&forceCommand, "force-command", "", "Critical option: force-command")
 	cmd.Flags().StringSliceVar(&sourceAddress, "source-address", nil, "Critical option: allowed CIDR source addresses")
 	cmd.Flags().StringVar(&destVault, "dest-vault", "", "Optional destination vault for the certificate record")
+	cmd.Flags().BoolVar(&allowWeakKey, "allow-weak-key", false, "Approve signing a weak or non-standard SSH public key")
 	cmd.Flags().StringVar(&out, "out", "", "Write signed certificate (.pub) to file")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing output file")
 	_ = cmd.MarkFlagRequired("pub-key")
@@ -632,6 +643,7 @@ func newSSHLoginCmd(rt *appRuntime) *cobra.Command {
 		principalsOver []string
 		outOverride    string
 		hostPattern    string
+		allowWeakKey   bool
 	)
 
 	cmd := &cobra.Command{
@@ -737,6 +749,14 @@ func newSSHLoginCmd(rt *appRuntime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			weakWarn, err := sshca.CheckPublicKeyBytesStrength(pubBytes)
+			if err != nil {
+				return err
+			}
+			approvedWeakKey, err := rt.confirmWeakKeyApproval(weakWarn, allowWeakKey)
+			if err != nil {
+				return err
+			}
 
 			res, err := svc.SignSSHKey(cmd.Context(), service.SignSSHRequest{
 				Vault:               rt.sshVault(cfg, prof.Vault),
@@ -749,6 +769,7 @@ func newSSHLoginCmd(rt *appRuntime) *cobra.Command {
 				NoDefaultExtensions: prof.NoDefaultExt,
 				ForceCommand:        prof.ForceCommand,
 				SourceAddress:       prof.SourceAddress,
+				AllowWeakKey:        approvedWeakKey,
 			})
 			if err != nil {
 				return err
@@ -812,6 +833,7 @@ func newSSHLoginCmd(rt *appRuntime) *cobra.Command {
 	cmd.Flags().StringSliceVar(&principalsOver, "principals", nil, "Override profile principals")
 	cmd.Flags().StringVar(&outOverride, "out", "", "Override output -cert.pub path")
 	cmd.Flags().StringVar(&hostPattern, "host-pattern", "*", "Host pattern for SSH config snippet when using an op:// public key")
+	cmd.Flags().BoolVar(&allowWeakKey, "allow-weak-key", false, "Approve signing a weak or non-standard SSH public key")
 	return cmd
 }
 

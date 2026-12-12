@@ -16,6 +16,7 @@ import (
 	"github.com/chrillebile/opca/internal/sshca"
 	"github.com/chrillebile/opca/internal/store"
 	"github.com/chrillebile/opca/internal/store/memory"
+	"golang.org/x/crypto/ssh"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
 
@@ -694,5 +695,216 @@ func TestStorePKCS12AndRenewalInheritance(t *testing.T) {
 	}
 	if _, _, _, err := pkcs12.DecodeChain(splitRenewed.PKCS12, "custom-p12-password"); err != nil {
 		t.Fatalf("DecodeChain(splitRenewed): %v", err)
+	}
+}
+
+func TestSecurityFixesServiceRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	mem := memory.New("PKI-Root", "PKI-Intermediate", "SSH-CA")
+	svc := New(mem)
+	svc.Now = func() time.Time { return now }
+
+	if _, err := svc.InitRootCA(ctx, InitRootRequest{
+		Name:       "root",
+		Vault:      "PKI-Root",
+		CommonName: "Root CA",
+		TTL:        10 * 365 * 24 * time.Hour,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.InitIntermediateCA(ctx, InitIntermediateRequest{
+		Name:        "inter",
+		Vault:       "PKI-Intermediate",
+		IssuerName:  "root",
+		IssuerVault: "PKI-Root",
+		CommonName:  "Inter CA",
+		TTL:         3 * 365 * 24 * time.Hour,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sans, _ := ca.ParseSANs([]string{"dns:api.internal"})
+	leaf, err := svc.IssueX509Cert(ctx, IssueCertRequest{
+		Vault:      "PKI-Intermediate",
+		CAName:     "inter",
+		CommonName: "api.internal",
+		Profile:    ca.ProfileServer,
+		SANs:       sans,
+		TTL:        90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GenerateCRL(ctx, GenerateCRLRequest{Vault: "PKI-Intermediate", CAName: "inter"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Comma in URI SAN must not inject a DNS SAN on renewal
+	csrKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commaSANs, err := ca.ParseSANs([]string{"uri:https://app.internal/cb?x=1,dns:injected.internal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commaCSRDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "comma.internal"},
+		URIs:    commaSANs.URIs,
+	}, csrKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commaCSRPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: commaCSRDER})
+	commaIssued, err := svc.SignCSR(ctx, SignCSRRequest{
+		Vault:   "PKI-Intermediate",
+		CAName:  "inter",
+		CSRPEM:  commaCSRPEM,
+		Profile: ca.ProfileServer,
+		TTL:     30 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("SignCSR(comma URI): %v", err)
+	}
+	commaRenewed, err := svc.RenewX509Cert(ctx, RenewCertRequest{
+		Vault:  "PKI-Intermediate",
+		Query:  commaIssued.Record.Serial,
+		CSRPEM: commaCSRPEM,
+	})
+	if err != nil {
+		t.Fatalf("RenewX509Cert(comma URI): %v", err)
+	}
+	renewedCert, err := ca.ParseCertPEM(commaRenewed.CertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(renewedCert.DNSNames) != 0 || len(renewedCert.URIs) != 1 || renewedCert.URIs[0].String() != "https://app.internal/cb?x=1,dns:injected.internal" {
+		t.Fatalf("unexpected SANs after renewal: DNS=%v URIs=%v", renewedCert.DNSNames, renewedCert.URIs)
+	}
+
+	// 2. Weak 1024-bit RSA CSR requires AllowWeakKey=true
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakCSRDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: "weak.internal"},
+		DNSNames: []string{"weak.internal"},
+	}, weakRSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakCSRPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: weakCSRDER})
+	if _, err := svc.SignCSR(ctx, SignCSRRequest{
+		Vault:   "PKI-Intermediate",
+		CAName:  "inter",
+		CSRPEM:  weakCSRPEM,
+		Profile: ca.ProfileServer,
+		TTL:     30 * 24 * time.Hour,
+	}); err == nil {
+		t.Fatal("expected SignCSR with 1024-bit RSA key to fail without AllowWeakKey")
+	}
+	if _, err := svc.SignCSR(ctx, SignCSRRequest{
+		Vault:        "PKI-Intermediate",
+		CAName:       "inter",
+		CSRPEM:       weakCSRPEM,
+		Profile:      ca.ProfileServer,
+		TTL:          30 * 24 * time.Hour,
+		AllowWeakKey: true,
+	}); err != nil {
+		t.Fatalf("expected SignCSR with AllowWeakKey=true to succeed: %v", err)
+	}
+
+	// 3. Weak 1024-bit RSA SSH key requires AllowWeakKey=true
+	if _, err := svc.InitSSHCA(ctx, InitSSHCARequest{Name: "user-ca", Vault: "SSH-CA", Role: sshca.RoleUser}); err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(&weakRSA.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPubBytes := ssh.MarshalAuthorizedKey(sshPub)
+	if _, err := svc.SignSSHKey(ctx, SignSSHRequest{
+		Vault:          "SSH-CA",
+		CAName:         "user-ca",
+		PublicKeyBytes: sshPubBytes,
+		Principals:     []string{"alice"},
+	}); err == nil {
+		t.Fatal("expected SignSSHKey with 1024-bit RSA key to fail without AllowWeakKey")
+	}
+	if _, err := svc.SignSSHKey(ctx, SignSSHRequest{
+		Vault:          "SSH-CA",
+		CAName:         "user-ca",
+		PublicKeyBytes: sshPubBytes,
+		Principals:     []string{"alice"},
+		AllowWeakKey:   true,
+	}); err != nil {
+		t.Fatalf("expected SignSSHKey with AllowWeakKey=true to succeed: %v", err)
+	}
+
+	// 4. Revoking Intermediate CA fails VerifyX509Cert(..., CheckCRL: true) both with and without Root CRL
+	if _, err := svc.InitIntermediateCA(ctx, InitIntermediateRequest{
+		Name:        "inter-no-root-crl",
+		Vault:       "PKI-Intermediate",
+		IssuerName:  "root",
+		IssuerVault: "PKI-Root",
+		CommonName:  "Inter No Root CRL",
+		TTL:         3 * 365 * 24 * time.Hour,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	noCRLLeaf, err := svc.IssueX509Cert(ctx, IssueCertRequest{
+		Vault:      "PKI-Intermediate",
+		CAName:     "inter-no-root-crl",
+		CommonName: "nocrl.internal",
+		Profile:    ca.ProfileServer,
+		SANs:       sans,
+		TTL:        90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GenerateCRL(ctx, GenerateCRLRequest{Vault: "PKI-Intermediate", CAName: "inter-no-root-crl"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RevokeX509CA(ctx, RevokeCARequest{
+		Vault:     "PKI-Intermediate",
+		RootVault: "PKI-Root",
+		CAName:    "inter-no-root-crl",
+		Reason:    ca.ReasonCACompromise,
+		UpdateCRL: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyX509Cert(ctx, VerifyCertRequest{
+		Vault:     "PKI-Intermediate",
+		RootVault: "PKI-Root",
+		CAName:    "inter-no-root-crl",
+		CertPEM:   noCRLLeaf.CertPEM,
+		DNSName:   "api.internal",
+		CheckCRL:  true,
+	}); err == nil {
+		t.Fatal("expected VerifyX509Cert to fail when issuing Intermediate CA is revoked even without Root CRL")
+	}
+
+	if _, err := svc.RevokeX509CA(ctx, RevokeCARequest{
+		Vault:     "PKI-Intermediate",
+		RootVault: "PKI-Root",
+		CAName:    "inter",
+		Reason:    ca.ReasonCACompromise,
+		UpdateCRL: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyX509Cert(ctx, VerifyCertRequest{
+		Vault:     "PKI-Intermediate",
+		RootVault: "PKI-Root",
+		CAName:    "inter",
+		CertPEM:   leaf.CertPEM,
+		DNSName:   "api.internal",
+		CheckCRL:  true,
+	}); err == nil {
+		t.Fatal("expected VerifyX509Cert to fail after Intermediate CA is revoked")
 	}
 }

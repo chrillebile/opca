@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -154,6 +155,26 @@ func (r *appRuntime) sshVault(cfg *config.Config, override string) string {
 		return override
 	}
 	return cfg.EffectiveSSHVault(r.flags.SSHVault, r.flags.Vault)
+}
+
+func (r *appRuntime) confirmWeakKeyApproval(warning string, alreadyAllowed bool) (bool, error) {
+	if warning == "" {
+		return false, nil
+	}
+	_, _ = fmt.Fprintf(r.deps.Err, "warning: %s\n", warning)
+	if alreadyAllowed {
+		return true, nil
+	}
+	if !r.flags.NonInteractive && !r.flags.JSON && r.deps.IsTTY() {
+		_, _ = fmt.Fprint(r.deps.Err, "Approve and continue signing this weak key? [y/N]: ")
+		line, _ := bufio.NewReader(r.deps.In).ReadString('\n')
+		ans := strings.ToLower(strings.TrimSpace(line))
+		if ans == "y" || ans == "yes" {
+			return true, nil
+		}
+		return false, fmt.Errorf("aborted: weak public key was not approved (%s)", warning)
+	}
+	return false, fmt.Errorf("weak public key requires approval: %s (re-run interactively to approve or pass --allow-weak-key)", warning)
 }
 
 // NewRootCmd constructs the opca CLI command tree.

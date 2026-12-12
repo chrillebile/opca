@@ -35,11 +35,12 @@ func newVerifyCmd(rt *appRuntime) *cobra.Command {
 				return fmt.Errorf("read certificate %q: %w", certPath, err)
 			}
 			res, err := svc.VerifyX509Cert(cmd.Context(), service.VerifyCertRequest{
-				Vault:    rt.caVault(cfg, ""),
-				CAName:   caName,
-				CertPEM:  certPEM,
-				DNSName:  dnsName,
-				CheckCRL: checkCRL,
+				Vault:     rt.caVault(cfg, ""),
+				RootVault: rt.rootVault(cfg, ""),
+				CAName:    caName,
+				CertPEM:   certPEM,
+				DNSName:   dnsName,
+				CheckCRL:  checkCRL,
 			})
 			if err != nil {
 				return err
