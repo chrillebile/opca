@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "release-type": "go",
+  "bump-minor-pre-major": true,
+  "include-v-in-tag": true,
+  "packages": {
+    ".": {
+      "package-name": "opca",
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        "cmd/opca/main.go"
+      ]
+    }
+  }
+}
