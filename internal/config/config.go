@@ -23,6 +23,7 @@ type SSHProfile struct {
 	NoDefaultExt  bool     `yaml:"no_default_extensions,omitempty" json:"no_default_extensions,omitempty"`
 	ForceCommand  string   `yaml:"force_command,omitempty" json:"force_command,omitempty"`
 	SourceAddress []string `yaml:"source_address,omitempty" json:"source_address,omitempty"`
+	Hosts         []string `yaml:"hosts,omitempty" json:"hosts,omitempty"`
 }
 
 // Config holds persistent CLI/TUI defaults for opca.

@@ -186,6 +186,19 @@ type PruneResult struct {
 	Warnings []string     `json:"warnings,omitempty"`
 }
 
+type MigrateRequest struct {
+	Vaults []string
+	DryRun bool
+}
+
+type MigrateResult struct {
+	DryRun   bool                 `json:"dry_run"`
+	Vaults   []string             `json:"vaults"`
+	Scanned  int                  `json:"scanned"`
+	Items    []store.MigratedItem `json:"items"`
+	Warnings []string             `json:"warnings,omitempty"`
+}
+
 type X509CertResult struct {
 	Record           *store.X509CertRecord `json:"record"`
 	CertPEM          []byte                `json:"-"`
@@ -340,6 +353,8 @@ func (s *Service) InitIntermediateCA(ctx context.Context, req InitIntermediateRe
 		Role:                  "intermediate",
 		IssuerName:            issuerRec.Name,
 		IssuerVault:           issuerRec.VaultName,
+		IssuerItemID:          issuerRec.ItemID,
+		IssuerVaultID:         issuerRec.VaultID,
 		CommonName:            res.Certificate.Subject.CommonName,
 		Serial:                res.Serial,
 		FingerprintSHA256:     res.Fingerprint,
@@ -580,6 +595,8 @@ func (s *Service) persistX509Leaf(
 		KeyType:           keyType,
 		CAName:            caRec.Name,
 		CAVault:           caRec.VaultName,
+		CAItemID:          caRec.ItemID,
+		CAVaultID:         caRec.VaultID,
 		Serial:            res.Serial,
 		FingerprintSHA256: res.Fingerprint,
 		NotBefore:         res.Certificate.NotBefore.UTC(),
@@ -950,6 +967,8 @@ func (s *Service) GenerateCRL(ctx context.Context, req GenerateCRLRequest) (*sto
 
 	crlRec := &store.CRLRecord{
 		CAName:       caRec.Name,
+		CAItemID:     caRec.ItemID,
+		CAVaultID:    caRec.VaultID,
 		CRLNumber:    crlNumber,
 		ThisUpdate:   parsed.ThisUpdate.UTC(),
 		NextUpdate:   parsed.NextUpdate.UTC(),
@@ -1145,6 +1164,7 @@ type SignSSHRequest struct {
 	NoDefaultExtensions bool
 	ForceCommand        string
 	SourceAddress       []string
+	Hosts               []string
 	AllowWeakKey        bool
 }
 
@@ -1162,6 +1182,7 @@ type IssueSSHRequest struct {
 	NoDefaultExtensions bool
 	ForceCommand        string
 	SourceAddress       []string
+	Hosts               []string
 	NativeSSHItem       bool
 }
 
@@ -1294,7 +1315,7 @@ func (s *Service) SignSSHKey(ctx context.Context, req SignSSHRequest) (*SSHCertR
 		return nil, err
 	}
 
-	return s.persistSSHCert(ctx, req.Vault, req.DestVault, req.DestItemID, req.DestItemTitle, caRec, signed, pubKey.Type(), nil, "", false, now)
+	return s.persistSSHCert(ctx, req.Vault, req.DestVault, req.DestItemID, req.DestItemTitle, caRec, signed, pubKey.Type(), nil, "", req.Hosts, false, now)
 }
 
 // IssueSSHCert generates a brand new SSH keypair and signs a certificate with CAName.
@@ -1354,7 +1375,7 @@ func (s *Service) IssueSSHCert(ctx context.Context, req IssueSSHRequest) (*SSHCe
 		return nil, err
 	}
 
-	return s.persistSSHCert(ctx, req.Vault, req.DestVault, req.DestItemID, req.DestItemTitle, caRec, signed, string(kt), gen.PrivateKeyPEM, gen.AuthorizedKey, req.NativeSSHItem, now)
+	return s.persistSSHCert(ctx, req.Vault, req.DestVault, req.DestItemID, req.DestItemTitle, caRec, signed, string(kt), gen.PrivateKeyPEM, gen.AuthorizedKey, req.Hosts, req.NativeSSHItem, now)
 }
 
 func (s *Service) persistSSHCert(
@@ -1368,6 +1389,7 @@ func (s *Service) persistSSHCert(
 	keyType string,
 	privKeyPEM []byte,
 	pubAuth string,
+	hosts []string,
 	nativeSSHItem bool,
 	now time.Time,
 ) (*SSHCertResult, error) {
@@ -1387,6 +1409,8 @@ func (s *Service) persistSSHCert(
 	ledgerRec := &store.SSHCertRecord{
 		CAName:            caRec.Name,
 		CAVault:           caRec.VaultName,
+		CAItemID:          caRec.ItemID,
+		CAVaultID:         caRec.VaultID,
 		Role:              caRec.Role,
 		KeyType:           keyType,
 		KeyID:             signed.Certificate.KeyId,
@@ -1400,6 +1424,7 @@ func (s *Service) persistSSHCert(
 		ValidBefore:       signed.ValidBefore,
 		Status:            store.StatusActive,
 		CertAuthorized:    signed.CertAuthorized,
+		Hosts:             store.NormalizeSSHHosts(hosts),
 		CreatedAt:         now,
 	}
 
@@ -1575,6 +1600,8 @@ func (s *Service) GenerateKRL(ctx context.Context, req GenerateKRLRequest) (*sto
 
 	krlRec := &store.KRLRecord{
 		CAName:       caRec.Name,
+		CAItemID:     caRec.ItemID,
+		CAVaultID:    caRec.VaultID,
 		Version:      version,
 		GeneratedAt:  now,
 		Comment:      req.Comment,
@@ -1693,6 +1720,38 @@ func (s *Service) Prune(ctx context.Context, req PruneRequest) (*PruneResult, er
 		}
 	}
 
+	return res, nil
+}
+
+// Migrate scans opca items across the specified vaults and updates legacy entries in place with
+// newly introduced native fields (Expires Date, same-vault CA References, and CRL/OCSP URLs).
+func (s *Service) Migrate(ctx context.Context, req MigrateRequest) (*MigrateResult, error) {
+	vaults := uniqueNonEmptyStrings(req.Vaults...)
+	if len(vaults) == 0 {
+		return nil, fmt.Errorf("at least one vault is required (configure vaults or pass --vaults / --all-vaults)")
+	}
+
+	res := &MigrateResult{
+		DryRun: req.DryRun,
+		Vaults: make([]string, 0, len(vaults)),
+		Items:  []store.MigratedItem{},
+	}
+	seenResolved := make(map[string]struct{}, len(vaults))
+	for _, v := range vaults {
+		vr, err := s.Store.MigrateVault(ctx, v, req.DryRun)
+		if err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(strings.TrimSpace(vr.Vault))
+		if _, dup := seenResolved[key]; dup {
+			continue
+		}
+		seenResolved[key] = struct{}{}
+		res.Vaults = append(res.Vaults, vr.Vault)
+		res.Scanned += vr.Scanned
+		res.Items = append(res.Items, vr.Items...)
+		res.Warnings = append(res.Warnings, vr.Warnings...)
+	}
 	return res, nil
 }
 

@@ -240,6 +240,7 @@ func NewRootCmd(deps Deps) *cobra.Command {
 		newVerifyCmd(rt),
 		newSSHCmd(rt),
 		newPruneCmd(rt),
+		newMigrateCmd(rt),
 		newConfigCmd(rt),
 		newSkillsCmd(rt),
 		newUICmd(rt),

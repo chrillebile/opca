@@ -800,3 +800,104 @@ func TestCLIWeakKeyApprovalAndRevokedCAVerify(t *testing.T) {
 		t.Fatal("expected verify --check-crl after Intermediate CA revocation to fail")
 	}
 }
+
+func TestCLISSHHostBookmarks(t *testing.T) {
+	mem := memory.New("SSH-CA")
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+
+	if _, err := runCLI(t, mem, cfgPath, false, nil,
+		"config", "set", "--auth", "service-account", "--ssh-vault", "SSH-CA",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "ssh", "ca", "init", "eng-user", "--role", "user"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLI(t, mem, cfgPath, false, nil,
+		"ssh", "issue", "--ca", "eng-user", "--principals", "alice", "--key-id", "alice@corp",
+		"--native-ssh-item", "--host", "ssh:alice@prod.internal", "--host", "deploy@staging.internal",
+	); err != nil {
+		t.Fatalf("ssh issue --host: %v", err)
+	}
+
+	showOut, err := runCLI(t, mem, cfgPath, false, nil, "ssh", "cert", "show", "alice@corp")
+	if err != nil {
+		t.Fatalf("ssh cert show: %v", err)
+	}
+	if !strings.Contains(showOut, "Hosts:") || !strings.Contains(showOut, "ssh://alice@prod.internal") || !strings.Contains(showOut, "ssh://deploy@staging.internal") {
+		t.Fatalf("expected normalized Hosts in ssh cert show, got:\n%s", showOut)
+	}
+}
+
+func TestCLIMigrateDryRunAndApply(t *testing.T) {
+	mem := memory.New("PKI-Shared", "App-Secrets")
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+
+	if _, err := runCLI(t, mem, cfgPath, false, nil,
+		"config", "set", "--auth", "service-account", "--vault", "PKI-Shared",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed legacy records missing same-vault CA Item references.
+	rootRec := &store.X509CARecord{Name: "root", Role: "root", CommonName: "Root", Serial: "01"}
+	if err := mem.SaveX509CA(context.Background(), "PKI-Shared", rootRec); err != nil {
+		t.Fatal(err)
+	}
+	interRec := &store.X509CARecord{Name: "inter", Role: "intermediate", IssuerName: "root", CommonName: "Inter", Serial: "02"}
+	if err := mem.SaveX509CA(context.Background(), "PKI-Shared", interRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.SaveX509Cert(context.Background(), "PKI-Shared", &store.X509CertRecord{
+		CommonName: "svc.internal",
+		CAName:     "inter",
+		Serial:     "03",
+		Status:     store.StatusActive,
+		CertPEM:    []byte("CERT"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conflicting --all-vaults and --vaults must fail.
+	if _, err := runCLI(t, mem, cfgPath, false, nil, "migrate", "--all-vaults", "--vaults", "PKI-Shared"); err == nil {
+		t.Fatal("expected --all-vaults with --vaults to fail")
+	}
+
+	// Dry-run previews upgrades without modifying state.
+	dryOut, err := runCLI(t, mem, cfgPath, false, nil, "migrate", "--dry-run")
+	if err != nil {
+		t.Fatalf("migrate --dry-run: %v", err)
+	}
+	if !strings.Contains(dryOut, "Would migrate 2 of 3 scanned item(s)") || !strings.Contains(dryOut, "CA: inter") {
+		t.Fatalf("unexpected migrate --dry-run output:\n%s", dryOut)
+	}
+	gotInter, _ := mem.GetX509CA(context.Background(), "PKI-Shared", "inter")
+	if gotInter.IssuerItemID != "" {
+		t.Fatalf("dry-run must not mutate store")
+	}
+
+	// JSON apply with --all-vaults updates items across configured & extra vaults.
+	jsonOut, err := runCLI(t, mem, cfgPath, false, nil, "--json", "migrate", "--all-vaults")
+	if err != nil {
+		t.Fatalf("migrate --all-vaults --json: %v", err)
+	}
+	var res service.MigrateResult
+	if err := json.Unmarshal([]byte(jsonOut), &res); err != nil {
+		t.Fatalf("unmarshal migrate JSON: %v", err)
+	}
+	if res.DryRun || res.Scanned != 3 || len(res.Items) != 2 || len(res.Vaults) != 2 {
+		t.Fatalf("unexpected migrate JSON result: %+v", res)
+	}
+
+	// Second run reports up-to-date.
+	againOut, err := runCLI(t, mem, cfgPath, false, nil, "migrate")
+	if err != nil {
+		t.Fatalf("migrate (second run): %v", err)
+	}
+	if !strings.Contains(againOut, "already up to date") {
+		t.Fatalf("expected 'already up to date' on second run, got:\n%s", againOut)
+	}
+}

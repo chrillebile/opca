@@ -188,6 +188,7 @@ func (a *app) mainLoop(ctx context.Context) error {
 						huh.NewOption("X.509 / TLS Certificates", "x509"),
 						huh.NewOption("SSH Certificates (OpenSSH)", "ssh"),
 						huh.NewOption("Prune Expired Certificates", "prune"),
+						huh.NewOption("Migrate Legacy 1Password Items", "migrate"),
 						huh.NewOption("Settings & 1Password Setup", "settings"),
 						huh.NewOption("Exit", "exit"),
 					).
@@ -209,6 +210,8 @@ func (a *app) mainLoop(ctx context.Context) error {
 			keepRunning, err = a.sshMenu(ctx)
 		case "prune":
 			keepRunning, err = a.flowPrune(ctx)
+		case "migrate":
+			keepRunning, err = a.flowMigrate(ctx)
 		case "settings":
 			keepRunning, err = a.settingsFlow(ctx)
 		}
