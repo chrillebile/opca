@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/chrillebile/opca/compare/v0.3.1...v0.4.0) (2026-12-13)
+
+
+### Features
+
+* add migrate command and native 1Password fields ([#6](https://github.com/chrillebile/opca/issues/6)) ([1a776ca](https://github.com/chrillebile/opca/commit/1a776cad5608e188149d0a84c9eb94cd59d042cb))
+
 ## [0.3.1](https://github.com/chrillebile/opca/compare/v0.3.0...v0.3.1) (2026-12-12)
 
 
