@@ -801,6 +801,122 @@ func (s *Store) ResolveSecret(_ context.Context, secretRef string) (string, erro
 	return "", fmt.Errorf("secret reference %q: %w", secretRef, store.ErrNotFound)
 }
 
+func (s *Store) MigrateVault(_ context.Context, vault string, dryRun bool) (*store.VaultMigrationResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	v, err := s.findVaultLocked(vault)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &store.VaultMigrationResult{
+		Vault:   v.info.Title,
+		Scanned: len(v.x509CAs) + len(v.x509Certs) + len(v.crls) + len(v.sshCAs) + len(v.sshCerts) + len(v.krls),
+	}
+
+	for _, rec := range v.x509CAs {
+		if strings.EqualFold(rec.Role, "intermediate") && rec.IssuerName != "" && rec.IssuerItemID == "" {
+			if issuer, ok := v.x509CAs[strings.ToLower(strings.TrimSpace(rec.IssuerName))]; ok {
+				if !dryRun {
+					rec.IssuerItemID = issuer.ItemID
+					rec.IssuerVaultID = issuer.VaultID
+				}
+				res.Items = append(res.Items, store.MigratedItem{
+					Kind:      "x509-ca",
+					Vault:     v.info.Title,
+					ItemID:    rec.ItemID,
+					ItemTitle: rec.ItemTitle,
+					Changes:   []string{"link Issuer CA Item reference"},
+				})
+			}
+		}
+	}
+
+	for _, rec := range v.x509Certs {
+		if rec.CAName != "" && rec.CAItemID == "" {
+			if caRec, ok := v.x509CAs[strings.ToLower(strings.TrimSpace(rec.CAName))]; ok {
+				if !dryRun {
+					rec.CAItemID = caRec.ItemID
+					rec.CAVaultID = caRec.VaultID
+				}
+				res.Items = append(res.Items, store.MigratedItem{
+					Kind:      "x509-cert",
+					Vault:     v.info.Title,
+					ItemID:    rec.ItemID,
+					ItemTitle: rec.ItemTitle,
+					Changes:   []string{"link Issuer CA Item reference"},
+				})
+			}
+		}
+	}
+
+	for _, rec := range v.crls {
+		if rec.CAName != "" && rec.CAItemID == "" {
+			if caRec, ok := v.x509CAs[strings.ToLower(strings.TrimSpace(rec.CAName))]; ok {
+				if !dryRun {
+					rec.CAItemID = caRec.ItemID
+					rec.CAVaultID = caRec.VaultID
+				}
+				res.Items = append(res.Items, store.MigratedItem{
+					Kind:      "x509-crl",
+					Vault:     v.info.Title,
+					ItemID:    rec.ItemID,
+					ItemTitle: rec.ItemTitle,
+					Changes:   []string{"link CA Item reference"},
+				})
+			}
+		}
+	}
+
+	for _, rec := range v.sshCerts {
+		if rec.CAName != "" && rec.CAItemID == "" {
+			if caRec, ok := v.sshCAs[strings.ToLower(strings.TrimSpace(rec.CAName))]; ok {
+				if !dryRun {
+					rec.CAItemID = caRec.ItemID
+					rec.CAVaultID = caRec.VaultID
+				}
+				res.Items = append(res.Items, store.MigratedItem{
+					Kind:      "ssh-cert",
+					Vault:     v.info.Title,
+					ItemID:    rec.ItemID,
+					ItemTitle: rec.ItemTitle,
+					Changes:   []string{"link Issuer CA Item reference"},
+				})
+			}
+		}
+	}
+
+	for _, rec := range v.krls {
+		if rec.CAName != "" && rec.CAItemID == "" {
+			if caRec, ok := v.sshCAs[strings.ToLower(strings.TrimSpace(rec.CAName))]; ok {
+				if !dryRun {
+					rec.CAItemID = caRec.ItemID
+					rec.CAVaultID = caRec.VaultID
+				}
+				res.Items = append(res.Items, store.MigratedItem{
+					Kind:      "ssh-krl",
+					Vault:     v.info.Title,
+					ItemID:    rec.ItemID,
+					ItemTitle: rec.ItemTitle,
+					Changes:   []string{"link CA Item reference"},
+				})
+			}
+		}
+	}
+
+	slices.SortFunc(res.Items, func(a, b store.MigratedItem) int {
+		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.ItemTitle, b.ItemTitle); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ItemID, b.ItemID)
+	})
+	return res, nil
+}
+
 func normalizeHexSerial(s string) string {
 	clean := strings.TrimSpace(strings.ToLower(s))
 	clean = strings.TrimPrefix(clean, "0x")
@@ -861,6 +977,7 @@ func cloneSSHCert(r *store.SSHCertRecord) *store.SSHCertRecord {
 	cp.Principals = slices.Clone(r.Principals)
 	cp.Extensions = slices.Clone(r.Extensions)
 	cp.SourceAddress = slices.Clone(r.SourceAddress)
+	cp.Hosts = slices.Clone(r.Hosts)
 	cp.PrivateKeyPEM = bytes.Clone(r.PrivateKeyPEM)
 	if r.RevokedAt != nil {
 		t := *r.RevokedAt

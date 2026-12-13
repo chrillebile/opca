@@ -31,6 +31,23 @@ type VaultInfo struct {
 	ActiveItemCount uint32 `json:"active_item_count,omitempty"`
 }
 
+// MigratedItem describes a single 1Password item that needs or received schema upgrades.
+type MigratedItem struct {
+	Kind      string   `json:"kind"`
+	Vault     string   `json:"vault"`
+	ItemID    string   `json:"item_id"`
+	ItemTitle string   `json:"item_title"`
+	Changes   []string `json:"changes"`
+}
+
+// VaultMigrationResult summarizes schema migration for a single vault.
+type VaultMigrationResult struct {
+	Vault    string         `json:"vault"`
+	Scanned  int            `json:"scanned"`
+	Items    []MigratedItem `json:"items,omitempty"`
+	Warnings []string       `json:"warnings,omitempty"`
+}
+
 // X509CARecord stores an X.509 Root or Intermediate CA.
 type X509CARecord struct {
 	ItemID                string     `json:"item_id,omitempty"`
@@ -41,6 +58,8 @@ type X509CARecord struct {
 	Role                  string     `json:"role"` // "root" or "intermediate"
 	IssuerName            string     `json:"issuer_name,omitempty"`
 	IssuerVault           string     `json:"issuer_vault,omitempty"`
+	IssuerItemID          string     `json:"issuer_item_id,omitempty"`
+	IssuerVaultID         string     `json:"-"`
 	CommonName            string     `json:"common_name"`
 	Serial                string     `json:"serial"`
 	FingerprintSHA256     string     `json:"fingerprint_sha256"`
@@ -70,6 +89,8 @@ type X509CertRecord struct {
 	KeyType           string     `json:"key_type,omitempty"`
 	CAName            string     `json:"ca_name"`
 	CAVault           string     `json:"ca_vault,omitempty"`
+	CAItemID          string     `json:"ca_item_id,omitempty"`
+	CAVaultID         string     `json:"-"`
 	Serial            string     `json:"serial"`
 	FingerprintSHA256 string     `json:"fingerprint_sha256"`
 	NotBefore         time.Time  `json:"not_before"`
@@ -95,6 +116,8 @@ type CRLRecord struct {
 	VaultName    string    `json:"vault_name,omitempty"`
 	ItemTitle    string    `json:"item_title,omitempty"`
 	CAName       string    `json:"ca_name"`
+	CAItemID     string    `json:"ca_item_id,omitempty"`
+	CAVaultID    string    `json:"-"`
 	CRLNumber    uint64    `json:"crl_number"`
 	ThisUpdate   time.Time `json:"this_update"`
 	NextUpdate   time.Time `json:"next_update"`
@@ -125,6 +148,8 @@ type SSHCertRecord struct {
 	ItemTitle         string     `json:"item_title,omitempty"`
 	CAName            string     `json:"ca_name"`
 	CAVault           string     `json:"ca_vault,omitempty"`
+	CAItemID          string     `json:"ca_item_id,omitempty"`
+	CAVaultID         string     `json:"-"`
 	Role              string     `json:"role"`
 	KeyType           string     `json:"key_type,omitempty"`
 	KeyID             string     `json:"key_id"`
@@ -142,6 +167,7 @@ type SSHCertRecord struct {
 	CertAuthorized    string     `json:"-"`
 	PrivateKeyPEM     []byte     `json:"-"`
 	NativeSSHItem     bool       `json:"native_ssh_item,omitempty"`
+	Hosts             []string   `json:"hosts,omitempty"`
 	DestVault         string     `json:"dest_vault,omitempty"`
 	DestItemID        string     `json:"dest_item_id,omitempty"`
 	DestItemTitle     string     `json:"dest_item_title,omitempty"`
@@ -155,6 +181,8 @@ type KRLRecord struct {
 	VaultName    string    `json:"vault_name,omitempty"`
 	ItemTitle    string    `json:"item_title,omitempty"`
 	CAName       string    `json:"ca_name"`
+	CAItemID     string    `json:"ca_item_id,omitempty"`
+	CAVaultID    string    `json:"-"`
 	Version      uint64    `json:"version"`
 	GeneratedAt  time.Time `json:"generated_at"`
 	Comment      string    `json:"comment,omitempty"`
@@ -217,6 +245,7 @@ type Store interface {
 
 	// Lifecycle & Secrets
 	ArchiveItem(ctx context.Context, vault, itemID string) error
+	MigrateVault(ctx context.Context, vault string, dryRun bool) (*VaultMigrationResult, error)
 	ResolveSecret(ctx context.Context, secretRef string) (string, error)
 }
 
@@ -249,6 +278,63 @@ func SecretRef(vaultNameOrID, itemTitleOrID, field string) string {
 		return ""
 	}
 	return fmt.Sprintf("op://%s/%s/%s", v, i, f)
+}
+
+// NormalizeSSHHostURL normalizes a user-supplied SSH host bookmark into an ssh:// (or sftp://) URL
+// suitable for 1Password SSH Bookmarks. Empty or scheme-only inputs return "".
+func NormalizeSSHHostURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(lower, "ssh://"):
+		rest := strings.TrimSpace(s[len("ssh://"):])
+		if rest == "" {
+			return ""
+		}
+		return "ssh://" + rest
+	case strings.HasPrefix(lower, "sftp://"):
+		rest := strings.TrimSpace(s[len("sftp://"):])
+		if rest == "" {
+			return ""
+		}
+		return "sftp://" + rest
+	case strings.HasPrefix(lower, "ssh:"):
+		rest := strings.TrimSpace(strings.TrimLeft(s[len("ssh:"):], "/"))
+		if rest == "" {
+			return ""
+		}
+		return "ssh://" + rest
+	case strings.HasPrefix(lower, "sftp:"):
+		rest := strings.TrimSpace(strings.TrimLeft(s[len("sftp:"):], "/"))
+		if rest == "" {
+			return ""
+		}
+		return "sftp://" + rest
+	default:
+		return "ssh://" + s
+	}
+}
+
+// NormalizeSSHHosts normalizes and case-insensitively deduplicates SSH host bookmark entries.
+func NormalizeSSHHosts(hosts []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(hosts))
+	for _, raw := range hosts {
+		norm := NormalizeSSHHostURL(raw)
+		if norm == "" {
+			continue
+		}
+		key := strings.ToLower(norm)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 // MatchX509Filter evaluates status and expiry filters for X.509 certificates.

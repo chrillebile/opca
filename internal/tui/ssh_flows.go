@@ -184,6 +184,7 @@ func (a *app) flowSSHSign(ctx context.Context) (bool, error) {
 		ttlStr        = defaultTTL
 		forceCmd      string
 		sourceCIDRs   string
+		hostsRaw      string
 		outPath       = defaultSSHCertOutPath(pubPath)
 	)
 	aborted, err := a.runForm(ctx, a.newForm(
@@ -207,6 +208,9 @@ func (a *app) flowSSHSign(ctx context.Context) (bool, error) {
 			huh.NewInput().
 				Title("Source Address CIDRs (optional, comma-separated)").
 				Value(&sourceCIDRs),
+			huh.NewInput().
+				Title("SSH Hosts / Bookmarks (optional, comma-separated, e.g. user@host)").
+				Value(&hostsRaw),
 			huh.NewInput().
 				Title("Output Certificate Path").
 				Value(&outPath),
@@ -239,6 +243,7 @@ func (a *app) flowSSHSign(ctx context.Context) (bool, error) {
 		TTL:            ttl,
 		ForceCommand:   forceCmd,
 		SourceAddress:  parseCommaList(sourceCIDRs),
+		Hosts:          parseCommaList(hostsRaw),
 		AllowWeakKey:   allowWeakKey,
 	})
 	if err != nil {
@@ -274,6 +279,7 @@ func (a *app) flowSSHIssue(ctx context.Context) (bool, error) {
 		keyID         string
 		keyType       = string(sshca.KeyTypeEd25519)
 		ttlStr        = defaultTTL
+		hostsRaw      string
 		outDir        string
 	)
 	aborted, err := a.runForm(ctx, a.newForm(
@@ -298,6 +304,9 @@ func (a *app) flowSSHIssue(ctx context.Context) (bool, error) {
 				Title("Validity TTL").
 				Validate(validateTTLInput).
 				Value(&ttlStr),
+			huh.NewInput().
+				Title("SSH Hosts / Bookmarks (optional, comma-separated, e.g. user@host)").
+				Value(&hostsRaw),
 			huh.NewInput().
 				Title("Export Directory (optional)").
 				Value(&outDir),
@@ -337,6 +346,7 @@ func (a *app) flowSSHIssue(ctx context.Context) (bool, error) {
 		KeyID:         keyID,
 		Principals:    parseCommaList(principalsRaw),
 		TTL:           ttl,
+		Hosts:         parseCommaList(hostsRaw),
 		NativeSSHItem: nativeSSHItem,
 	})
 	if err != nil {
@@ -401,8 +411,11 @@ func (a *app) flowSSHListInspect(ctx context.Context) (bool, error) {
 		"CA:          " + rec.CAName,
 		"Status:      " + string(rec.Status),
 		"Valid Until: " + rec.ValidBefore.Format(time.RFC3339),
-		"Cert Ref:    " + store.SecretRef(rec.VaultName, rec.ItemTitle, "certificate"),
 	}
+	if len(rec.Hosts) > 0 {
+		lines = append(lines, "Hosts:       "+strings.Join(rec.Hosts, ", "))
+	}
+	lines = append(lines, "Cert Ref:    "+store.SecretRef(rec.VaultName, rec.ItemTitle, "certificate"))
 	return a.showSuccess(ctx, "SSH Certificate: "+rec.KeyID, lines), nil
 }
 

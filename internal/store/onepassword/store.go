@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -556,12 +555,7 @@ func (s *Store) SaveCRL(ctx context.Context, vault string, rec *store.CRLRecord)
 		return fmt.Errorf("fetch existing CRL item: %w", err)
 	}
 	item, err = s.updateArtifactItem(ctx, item, fileIDCRLPEM, "crl.pem", rec.CRLNumber, rec.CRLPEM, func(cur *sdk.Item) {
-		setOrAppendMetaField(cur, "crl_number", "CRL Number", strconv.FormatUint(rec.CRLNumber, 10))
-		setOrAppendMetaField(cur, "this_update", "This Update", formatTime(rec.ThisUpdate))
-		setOrAppendMetaField(cur, "next_update", "Next Update", formatTime(rec.NextUpdate))
-		setOrAppendMetaField(cur, "revoked_count", "Revoked Count", strconv.Itoa(rec.RevokedCount))
-		cur.Notes = fmt.Sprintf("opca X.509 CRL\nCA: %s\nCRL Number: %d\nRevoked Count: %d\nNext Update: %s",
-			rec.CAName, rec.CRLNumber, rec.RevokedCount, formatTime(rec.NextUpdate))
+		applyCRLUpdate(cur, rec)
 	})
 	if err != nil {
 		return fmt.Errorf("save CRL: %w", err)
@@ -941,12 +935,7 @@ func (s *Store) SaveKRL(ctx context.Context, vault string, rec *store.KRLRecord)
 		return fmt.Errorf("fetch existing SSH KRL item: %w", err)
 	}
 	item, err = s.updateArtifactItem(ctx, item, fileIDSSHKRL, "revoked.krl", rec.Version, rec.KRLBytes, func(cur *sdk.Item) {
-		setOrAppendMetaField(cur, "krl_version", "KRL Version", strconv.FormatUint(rec.Version, 10))
-		setOrAppendMetaField(cur, "generated_at", "Generated At", formatTime(rec.GeneratedAt))
-		setOrAppendMetaField(cur, "comment", "Comment", rec.Comment)
-		setOrAppendMetaField(cur, "revoked_count", "Revoked Count", strconv.Itoa(rec.RevokedCount))
-		cur.Notes = fmt.Sprintf("opca OpenSSH Key Revocation List\nCA: %s\nKRL Version: %d\nRevoked Count: %d\nGenerated At: %s",
-			rec.CAName, rec.Version, rec.RevokedCount, formatTime(rec.GeneratedAt))
+		applyKRLUpdate(cur, rec)
 	})
 	if err != nil {
 		return fmt.Errorf("save SSH KRL: %w", err)

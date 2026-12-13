@@ -207,6 +207,7 @@ func newSSHSignCmd(rt *appRuntime) *cobra.Command {
 		noDefaultExt  bool
 		forceCommand  string
 		sourceAddress []string
+		hosts         []string
 		destVault     string
 		allowWeakKey  bool
 		out           string
@@ -260,6 +261,7 @@ func newSSHSignCmd(rt *appRuntime) *cobra.Command {
 				NoDefaultExtensions: noDefaultExt,
 				ForceCommand:        forceCommand,
 				SourceAddress:       sourceAddress,
+				Hosts:               hosts,
 				AllowWeakKey:        approvedWeakKey,
 			})
 			if err != nil {
@@ -295,6 +297,7 @@ func newSSHSignCmd(rt *appRuntime) *cobra.Command {
 	cmd.Flags().BoolVar(&noDefaultExt, "no-default-extensions", false, "Do not add standard OpenSSH user extensions (permit-pty, etc.)")
 	cmd.Flags().StringVar(&forceCommand, "force-command", "", "Critical option: force-command")
 	cmd.Flags().StringSliceVar(&sourceAddress, "source-address", nil, "Critical option: allowed CIDR source addresses")
+	cmd.Flags().StringSliceVar(&hosts, "host", nil, "Optional SSH host bookmark(s) for 1Password (e.g. user@host, ssh:user@host, or ssh://user@host)")
 	cmd.Flags().StringVar(&destVault, "dest-vault", "", "Optional destination vault for the certificate record")
 	cmd.Flags().BoolVar(&allowWeakKey, "allow-weak-key", false, "Approve signing a weak or non-standard SSH public key")
 	cmd.Flags().StringVar(&out, "out", "", "Write signed certificate (.pub) to file")
@@ -315,6 +318,7 @@ func newSSHIssueCmd(rt *appRuntime) *cobra.Command {
 		noDefaultExt  bool
 		forceCommand  string
 		sourceAddress []string
+		hosts         []string
 		destVault     string
 		outDir        string
 		force         bool
@@ -359,6 +363,7 @@ func newSSHIssueCmd(rt *appRuntime) *cobra.Command {
 				NoDefaultExtensions: noDefaultExt,
 				ForceCommand:        forceCommand,
 				SourceAddress:       sourceAddress,
+				Hosts:               hosts,
 				NativeSSHItem:       nativeSSHItem,
 			})
 			if err != nil {
@@ -422,6 +427,7 @@ func newSSHIssueCmd(rt *appRuntime) *cobra.Command {
 	cmd.Flags().BoolVar(&noDefaultExt, "no-default-extensions", false, "Omit default user extensions")
 	cmd.Flags().StringVar(&forceCommand, "force-command", "", "Critical option: force-command")
 	cmd.Flags().StringSliceVar(&sourceAddress, "source-address", nil, "Critical option: allowed source CIDRs")
+	cmd.Flags().StringSliceVar(&hosts, "host", nil, "Optional SSH host bookmark(s) for 1Password (e.g. user@host, ssh:user@host, or ssh://user@host)")
 	cmd.Flags().StringVar(&destVault, "dest-vault", "", "Optional destination vault for the issued keypair + cert")
 	cmd.Flags().StringVar(&outDir, "out-dir", "", "Write private key (0600), public key, and cert to directory")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing files")
@@ -529,6 +535,9 @@ func newSSHCertShowCmd(rt *appRuntime) *cobra.Command {
 			_, _ = fmt.Fprintf(rt.deps.Out, "Fingerprint:   %s\n", rec.FingerprintSHA256)
 			if rec.NativeSSHItem {
 				_, _ = fmt.Fprintf(rt.deps.Out, "Item Type:     1Password SSH Key (SSH Agent compatible)\n")
+			}
+			if len(rec.Hosts) > 0 {
+				_, _ = fmt.Fprintf(rt.deps.Out, "Hosts:         %s\n", strings.Join(rec.Hosts, ", "))
 			}
 			_, _ = fmt.Fprintf(rt.deps.Out, "Cert Ref:      %s\n", store.SecretRef(rec.VaultName, rec.ItemTitle, "certificate"))
 			if hasKey {
@@ -769,6 +778,7 @@ func newSSHLoginCmd(rt *appRuntime) *cobra.Command {
 				NoDefaultExtensions: prof.NoDefaultExt,
 				ForceCommand:        prof.ForceCommand,
 				SourceAddress:       prof.SourceAddress,
+				Hosts:               prof.Hosts,
 				AllowWeakKey:        approvedWeakKey,
 			})
 			if err != nil {

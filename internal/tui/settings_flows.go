@@ -326,6 +326,111 @@ func (a *app) flowPrune(ctx context.Context) (bool, error) {
 	return a.showSuccess(ctx, "Vault Prune Complete", lines), nil
 }
 
+func (a *app) flowMigrate(ctx context.Context) (bool, error) {
+	vaults, err := a.svc.Store.ListVaults(ctx)
+	if err != nil {
+		return true, err
+	}
+	if len(vaults) == 0 {
+		return true, fmt.Errorf("no accessible 1Password vaults found")
+	}
+
+	configured := make(map[string]bool)
+	for _, v := range []string{a.rootVault(), a.caVault(), a.sshVault(), a.cfg.Vault} {
+		if t := strings.ToLower(strings.TrimSpace(v)); t != "" {
+			configured[t] = true
+		}
+	}
+
+	opts := make([]huh.Option[string], 0, len(vaults))
+	for _, v := range vaults {
+		opt := huh.NewOption(fmt.Sprintf("%s (%s)", v.Title, v.ID), v.Title)
+		if configured[strings.ToLower(strings.TrimSpace(v.Title))] || configured[strings.ToLower(strings.TrimSpace(v.ID))] {
+			opt = opt.Selected(true)
+		}
+		opts = append(opts, opt)
+	}
+
+	var selectedVaults []string
+	aborted, err := a.runForm(ctx, a.newForm(
+		huh.NewGroup(
+			huh.NewMultiSelect[string]().
+				Title("Select Vaults to Migrate").
+				Description("Space to toggle vaults (include destination vaults like App-Secrets if used), Enter to preview").
+				Options(opts...).
+				Validate(func(vals []string) error {
+					if len(vals) == 0 {
+						return fmt.Errorf("select at least one vault")
+					}
+					return nil
+				}).
+				Value(&selectedVaults),
+		),
+	))
+	if err != nil || aborted {
+		return true, err
+	}
+
+	preview, err := a.svc.Migrate(ctx, service.MigrateRequest{
+		Vaults: selectedVaults,
+		DryRun: true,
+	})
+	if err != nil {
+		return true, err
+	}
+	if len(preview.Items) == 0 {
+		lines := []string{
+			fmt.Sprintf("All %d scanned opca item(s) are already up to date.", preview.Scanned),
+			"Vaults: " + strings.Join(preview.Vaults, ", "),
+		}
+		for _, w := range preview.Warnings {
+			lines = append(lines, "Warning: "+w)
+		}
+		return a.showSuccess(ctx, "Already Up to Date", lines), nil
+	}
+
+	limit := len(preview.Items)
+	if limit > 20 {
+		limit = 20
+	}
+	_, _ = fmt.Fprintf(a.out, "\nItems to upgrade (%d of %d scanned):\n", len(preview.Items), preview.Scanned)
+	for _, it := range preview.Items[:limit] {
+		_, _ = fmt.Fprintf(a.out, "  - [%s] %s (%s): %s\n",
+			it.Kind, it.ItemTitle, it.Vault, strings.Join(it.Changes, "; "))
+	}
+	if len(preview.Items) > limit {
+		_, _ = fmt.Fprintf(a.out, "  ... and %d more\n", len(preview.Items)-limit)
+	}
+
+	confirm := false
+	aborted, err = a.runForm(ctx, a.newForm(
+		huh.NewGroup(
+			huh.NewConfirm().
+				Title(fmt.Sprintf("Migrate %d item(s) in 1Password?", len(preview.Items))).
+				Value(&confirm),
+		),
+	))
+	if err != nil || aborted || !confirm {
+		return true, err
+	}
+
+	res, err := a.svc.Migrate(ctx, service.MigrateRequest{
+		Vaults: selectedVaults,
+		DryRun: false,
+	})
+	if err != nil {
+		return true, err
+	}
+	lines := []string{
+		fmt.Sprintf("Migrated %d of %d scanned item(s)", len(res.Items), res.Scanned),
+		"Vaults: " + strings.Join(res.Vaults, ", "),
+	}
+	for _, w := range res.Warnings {
+		lines = append(lines, "Warning: "+w)
+	}
+	return a.showSuccess(ctx, "Vault Migration Complete", lines), nil
+}
+
 func validateNonEmpty(label string) func(string) error {
 	return func(s string) error {
 		if strings.TrimSpace(s) == "" {

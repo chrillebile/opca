@@ -908,3 +908,155 @@ func TestSecurityFixesServiceRegressions(t *testing.T) {
 		t.Fatal("expected VerifyX509Cert to fail after Intermediate CA is revoked")
 	}
 }
+
+func TestCAItemRefsAndSSHHostNormalization(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.New("PKI-Shared", "SSH-CA", "App-Secrets")
+	svc := New(mem)
+
+	rootRes, err := svc.InitRootCA(ctx, InitRootRequest{
+		Name:       "root",
+		Vault:      "PKI-Shared",
+		CommonName: "Root CA",
+		TTL:        10 * 365 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	interRes, err := svc.InitIntermediateCA(ctx, InitIntermediateRequest{
+		Name:        "inter",
+		Vault:       "PKI-Shared",
+		IssuerName:  "root",
+		IssuerVault: "PKI-Shared",
+		CommonName:  "Inter CA",
+		TTL:         3 * 365 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if interRes.Record.IssuerItemID != rootRes.Record.ItemID || interRes.Record.IssuerVaultID != rootRes.Record.VaultID {
+		t.Fatalf("InitIntermediateCA IssuerItemID/VaultID = (%q, %q), want (%q, %q)",
+			interRes.Record.IssuerItemID, interRes.Record.IssuerVaultID, rootRes.Record.ItemID, rootRes.Record.VaultID)
+	}
+
+	leafSANs, err := ca.ParseSANs([]string{"dns:svc.internal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafRes, err := svc.IssueX509Cert(ctx, IssueCertRequest{
+		Vault:      "PKI-Shared",
+		CAName:     "inter",
+		CommonName: "svc.internal",
+		Profile:    ca.ProfileServer,
+		SANs:       leafSANs,
+		TTL:        30 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leafRes.Record.CAItemID != interRes.Record.ItemID || leafRes.Record.CAVaultID != interRes.Record.VaultID {
+		t.Fatalf("IssueX509Cert CAItemID/VaultID = (%q, %q), want (%q, %q)",
+			leafRes.Record.CAItemID, leafRes.Record.CAVaultID, interRes.Record.ItemID, interRes.Record.VaultID)
+	}
+
+	crlRec, err := svc.GenerateCRL(ctx, GenerateCRLRequest{Vault: "PKI-Shared", CAName: "inter"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if crlRec.CAItemID != interRes.Record.ItemID || crlRec.CAVaultID != interRes.Record.VaultID {
+		t.Fatalf("GenerateCRL CAItemID/VaultID = (%q, %q), want (%q, %q)",
+			crlRec.CAItemID, crlRec.CAVaultID, interRes.Record.ItemID, interRes.Record.VaultID)
+	}
+
+	sshCARes, err := svc.InitSSHCA(ctx, InitSSHCARequest{Name: "user-ca", Vault: "SSH-CA", Role: sshca.RoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshRes, err := svc.IssueSSHCert(ctx, IssueSSHRequest{
+		Vault:         "SSH-CA",
+		DestVault:     "App-Secrets",
+		CAName:        "user-ca",
+		KeyID:         "alice@corp",
+		Principals:    []string{"alice"},
+		TTL:           8 * time.Hour,
+		Hosts:         []string{"ssh:alice@prod.internal", "deploy@staging.internal"},
+		NativeSSHItem: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sshRes.Record.CAItemID != sshCARes.Record.ItemID || sshRes.Record.CAVaultID != sshCARes.Record.VaultID {
+		t.Fatalf("IssueSSHCert CAItemID/VaultID = (%q, %q), want (%q, %q)",
+			sshRes.Record.CAItemID, sshRes.Record.CAVaultID, sshCARes.Record.ItemID, sshCARes.Record.VaultID)
+	}
+	if len(sshRes.Record.Hosts) != 2 || sshRes.Record.Hosts[0] != "ssh://alice@prod.internal" || sshRes.Record.Hosts[1] != "ssh://deploy@staging.internal" {
+		t.Fatalf("IssueSSHCert normalized Hosts = %#v", sshRes.Record.Hosts)
+	}
+
+	krlRec, err := svc.GenerateKRL(ctx, GenerateKRLRequest{Vault: "SSH-CA", CAName: "user-ca"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if krlRec.CAItemID != sshCARes.Record.ItemID || krlRec.CAVaultID != sshCARes.Record.VaultID {
+		t.Fatalf("GenerateKRL CAItemID/VaultID = (%q, %q), want (%q, %q)",
+			krlRec.CAItemID, krlRec.CAVaultID, sshCARes.Record.ItemID, sshCARes.Record.VaultID)
+	}
+}
+
+func TestServiceMigrate(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.New("PKI-Shared", "App-Secrets")
+	svc := New(mem)
+
+	rootRec := &store.X509CARecord{Name: "root", Role: "root", CommonName: "Root", Serial: "01"}
+	if err := mem.SaveX509CA(ctx, "PKI-Shared", rootRec); err != nil {
+		t.Fatal(err)
+	}
+	interRec := &store.X509CARecord{Name: "inter", Role: "intermediate", IssuerName: "root", IssuerVault: "PKI-Shared", CommonName: "Inter", Serial: "02"}
+	if err := mem.SaveX509CA(ctx, "PKI-Shared", interRec); err != nil {
+		t.Fatal(err)
+	}
+	certRec := &store.X509CertRecord{CommonName: "svc.internal", CAName: "inter", Serial: "03", Status: store.StatusActive, CertPEM: []byte("CERT")}
+	if err := mem.SaveX509Cert(ctx, "PKI-Shared", certRec); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.Migrate(ctx, MigrateRequest{}); err == nil {
+		t.Fatal("expected error when no vaults provided")
+	}
+
+	// Dry-run previews upgrades without modifying stored items.
+	dry, err := svc.Migrate(ctx, MigrateRequest{Vaults: []string{"PKI-Shared", "PKI-Shared", "App-Secrets"}, DryRun: true})
+	if err != nil {
+		t.Fatalf("Migrate(dry-run): %v", err)
+	}
+	if len(dry.Vaults) != 2 || dry.Scanned != 3 || len(dry.Items) != 2 {
+		t.Fatalf("unexpected dry-run result: %+v", dry)
+	}
+	gotInter, _ := mem.GetX509CA(ctx, "PKI-Shared", "inter")
+	if gotInter.IssuerItemID != "" {
+		t.Fatalf("dry-run must not mutate IssuerItemID, got %q", gotInter.IssuerItemID)
+	}
+
+	// Apply migration and verify updated links + idempotency on second run.
+	applied, err := svc.Migrate(ctx, MigrateRequest{Vaults: []string{"PKI-Shared"}, DryRun: false})
+	if err != nil {
+		t.Fatalf("Migrate(apply): %v", err)
+	}
+	if len(applied.Items) != 2 {
+		t.Fatalf("expected 2 migrated items, got %+v", applied)
+	}
+	gotInter, _ = mem.GetX509CA(ctx, "PKI-Shared", "inter")
+	gotCert, _ := mem.GetX509Cert(ctx, "PKI-Shared", "03")
+	if gotInter.IssuerItemID != rootRec.ItemID || gotCert.CAItemID != interRec.ItemID {
+		t.Fatalf("expected CA refs populated after migrate: inter=%q cert=%q", gotInter.IssuerItemID, gotCert.CAItemID)
+	}
+
+	second, err := svc.Migrate(ctx, MigrateRequest{Vaults: []string{"PKI-Shared"}, DryRun: false})
+	if err != nil {
+		t.Fatalf("Migrate(second): %v", err)
+	}
+	if len(second.Items) != 0 || second.Scanned != 3 {
+		t.Fatalf("expected idempotent second run with 0 changes, got %+v", second)
+	}
+}

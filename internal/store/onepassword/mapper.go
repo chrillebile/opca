@@ -73,6 +73,24 @@ func topConcealedField(id, title, val string) sdk.ItemField {
 	}
 }
 
+func topDateField(id, title, val string) sdk.ItemField {
+	return sdk.ItemField{
+		ID:        id,
+		Title:     title,
+		FieldType: sdk.ItemFieldTypeDate,
+		Value:     val,
+	}
+}
+
+func topURLField(id, title, val string) sdk.ItemField {
+	return sdk.ItemField{
+		ID:        id,
+		Title:     title,
+		FieldType: sdk.ItemFieldTypeURL,
+		Value:     val,
+	}
+}
+
 func metaTextField(id, title, val string) sdk.ItemField {
 	sec := sectionMetadata
 	return sdk.ItemField{
@@ -80,6 +98,28 @@ func metaTextField(id, title, val string) sdk.ItemField {
 		Title:     title,
 		SectionID: &sec,
 		FieldType: sdk.ItemFieldTypeText,
+		Value:     val,
+	}
+}
+
+func metaURLField(id, title, val string) sdk.ItemField {
+	sec := sectionMetadata
+	return sdk.ItemField{
+		ID:        id,
+		Title:     title,
+		SectionID: &sec,
+		FieldType: sdk.ItemFieldTypeURL,
+		Value:     val,
+	}
+}
+
+func metaRefField(id, title, val string) sdk.ItemField {
+	sec := sectionMetadata
+	return sdk.ItemField{
+		ID:        id,
+		Title:     title,
+		SectionID: &sec,
+		FieldType: sdk.ItemFieldTypeReference,
 		Value:     val,
 	}
 }
@@ -125,6 +165,114 @@ func setOrAppendMetaField(item *sdk.Item, id, title, val string) {
 	setField(item, id, title, &sec, sdk.ItemFieldTypeText, val)
 }
 
+func setTopDateField(item *sdk.Item, id, title string, t time.Time) {
+	if d := formatDate(t); d != "" {
+		setField(item, id, title, nil, sdk.ItemFieldTypeDate, d)
+	} else {
+		deleteField(item, id)
+	}
+}
+
+func sameVaultRef(targetVaultID, refVaultID, refItemID string) bool {
+	tv := strings.TrimSpace(targetVaultID)
+	rv := strings.TrimSpace(refVaultID)
+	ri := strings.TrimSpace(refItemID)
+	return tv != "" && rv != "" && ri != "" && tv == rv
+}
+
+func setMetaRefField(item *sdk.Item, id, title, targetVaultID, refVaultID, refItemID string) {
+	if sameVaultRef(targetVaultID, refVaultID, refItemID) {
+		sec := sectionMetadata
+		setField(item, id, title, &sec, sdk.ItemFieldTypeReference, strings.TrimSpace(refItemID))
+	} else {
+		deleteField(item, id)
+	}
+}
+
+func appendMetaURLFields(fields []sdk.ItemField, singleID, multiPrefix, titleBase string, urls []string) []sdk.ItemField {
+	var clean []string
+	for _, raw := range urls {
+		if u := strings.TrimSpace(raw); u != "" {
+			clean = append(clean, u)
+		}
+	}
+	switch len(clean) {
+	case 0:
+		return fields
+	case 1:
+		return append(fields, metaURLField(singleID, titleBase, clean[0]))
+	default:
+		for i, u := range clean {
+			fields = append(fields, metaURLField(
+				fmt.Sprintf("%s_%d", multiPrefix, i+1),
+				fmt.Sprintf("%s %d", titleBase, i+1),
+				u,
+			))
+		}
+		return fields
+	}
+}
+
+func extractURLFields(fields []sdk.ItemField, singleID, multiPrefix string) []string {
+	var out []string
+	prefix := multiPrefix + "_"
+	for _, f := range fields {
+		switch {
+		case f.ID == singleID:
+			if f.FieldType == sdk.ItemFieldTypeURL {
+				if u := strings.TrimSpace(f.Value); u != "" {
+					out = append(out, u)
+				}
+			} else {
+				out = append(out, splitCSV(f.Value)...)
+			}
+		case strings.HasPrefix(f.ID, prefix):
+			if u := strings.TrimSpace(f.Value); u != "" {
+				out = append(out, u)
+			}
+		}
+	}
+	return out
+}
+
+func appendSSHHostFields(fields []sdk.ItemField, hosts []string) []sdk.ItemField {
+	clean := store.NormalizeSSHHosts(hosts)
+	switch len(clean) {
+	case 0:
+		return fields
+	case 1:
+		return append(fields, topURLField("ssh_host_1", "SSH Host", clean[0]))
+	default:
+		for i, h := range clean {
+			fields = append(fields, topURLField(
+				fmt.Sprintf("ssh_host_%d", i+1),
+				fmt.Sprintf("SSH Host %d", i+1),
+				h,
+			))
+		}
+		return fields
+	}
+}
+
+func setSSHHostFields(item *sdk.Item, hosts []string) {
+	item.Fields = slices.DeleteFunc(item.Fields, func(f sdk.ItemField) bool {
+		return strings.HasPrefix(f.ID, "ssh_host_")
+	})
+	item.Fields = appendSSHHostFields(item.Fields, hosts)
+}
+
+func extractSSHHostFields(fields []sdk.ItemField) []string {
+	var out []string
+	for _, f := range fields {
+		if strings.HasPrefix(f.ID, "ssh_host_") {
+			if h := strings.TrimSpace(f.Value); h != "" {
+				out = append(out, h)
+			}
+		}
+	}
+	return out
+}
+
 func syncRevokedTag(tags []string, status store.CertStatus) []string {
 	if status == store.StatusRevoked {
 		if !hasTag(tags, tagRevoked) {
@@ -167,6 +315,17 @@ func formatTime(t time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+func formatDate(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	u := t.UTC()
+	if u.Year() < 1 || u.Year() > 9999 {
+		return ""
+	}
+	return u.Format("2006-01-02")
 }
 
 func parseTime(s string) time.Time {
@@ -237,23 +396,35 @@ func x509CAToCreateParams(vaultID string, rec *store.X509CARecord) sdk.ItemCreat
 		topConcealedField("private_key", "private_key", string(rec.PrivateKeyPEM)),
 		topTextField("certificate", "certificate", string(rec.CertPEM)),
 		topTextField("chain", "chain", string(rec.ChainPEM)),
+	}
+	if d := formatDate(rec.NotAfter); d != "" {
+		fields = append(fields, topDateField("expires", "Expires", d))
+	}
+	fields = append(fields,
 		metaTextField("ca_name", "CA Name", rec.Name),
 		metaTextField("role", "Role", rec.Role),
 		metaTextField("issuer_name", "Issuer Name", rec.IssuerName),
 		metaTextField("issuer_vault", "Issuer Vault", rec.IssuerVault),
+	)
+	if sameVaultRef(vaultID, rec.IssuerVaultID, rec.IssuerItemID) {
+		fields = append(fields, metaRefField("issuer_ca_ref", "Issuer CA Item", rec.IssuerItemID))
+	}
+	fields = append(fields,
 		metaTextField("cn", "Common Name", rec.CommonName),
 		metaTextField("serial", "Serial", rec.Serial),
 		metaTextField("fingerprint_sha256", "Fingerprint SHA-256", rec.FingerprintSHA256),
 		metaTextField("key_type", "Key Type", rec.KeyType),
 		metaTextField("not_before", "Not Before", formatTime(rec.NotBefore)),
 		metaTextField("not_after", "Not After", formatTime(rec.NotAfter)),
-		metaTextField("crl_distribution_points", "CRL URLs", joinCSV(rec.CRLDistributionPoints)),
-		metaTextField("ocsp_servers", "OCSP URLs", joinCSV(rec.OCSPServers)),
+	)
+	fields = appendMetaURLFields(fields, "crl_distribution_points", "crl_url", "CRL URL", rec.CRLDistributionPoints)
+	fields = appendMetaURLFields(fields, "ocsp_servers", "ocsp_url", "OCSP URL", rec.OCSPServers)
+	fields = append(fields,
 		metaTextField("status", "Status", string(status)),
 		metaTextField("revoked_at", "Revoked At", formatTimePtr(rec.RevokedAt)),
 		metaTextField("revocation_reason", "Revocation Reason", rec.RevocationReason),
 		metaTextField("created_at", "Created At", formatTime(rec.CreatedAt)),
-	}
+	)
 
 	files := []sdk.FileCreateParams{
 		{
@@ -303,20 +474,24 @@ func itemToX509CA(vaultName string, item sdk.Item, includeKey bool) *store.X509C
 		Role:                  f["role"],
 		IssuerName:            f["issuer_name"],
 		IssuerVault:           f["issuer_vault"],
+		IssuerItemID:          f["issuer_ca_ref"],
 		CommonName:            f["cn"],
 		Serial:                f["serial"],
 		FingerprintSHA256:     f["fingerprint_sha256"],
 		KeyType:               f["key_type"],
 		NotBefore:             parseTime(f["not_before"]),
 		NotAfter:              parseTime(f["not_after"]),
-		CRLDistributionPoints: splitCSV(f["crl_distribution_points"]),
-		OCSPServers:           splitCSV(f["ocsp_servers"]),
+		CRLDistributionPoints: extractURLFields(item.Fields, "crl_distribution_points", "crl_url"),
+		OCSPServers:           extractURLFields(item.Fields, "ocsp_servers", "ocsp_url"),
 		CertPEM:               []byte(f["certificate"]),
 		ChainPEM:              []byte(f["chain"]),
 		Status:                status,
 		RevokedAt:             revokedAt,
 		RevocationReason:      f["revocation_reason"],
 		CreatedAt:             parseTime(f["created_at"]),
+	}
+	if rec.IssuerItemID != "" {
+		rec.IssuerVaultID = item.VaultID
 	}
 	if includeKey && f["private_key"] != "" {
 		rec.PrivateKeyPEM = []byte(f["private_key"])
@@ -367,6 +542,9 @@ func x509CertToCreateParams(vaultID string, rec *store.X509CertRecord) sdk.ItemC
 	if rec.PKCS12Passphrase != "" {
 		fields = append(fields, topConcealedField("p12_passphrase", "p12_passphrase", rec.PKCS12Passphrase))
 	}
+	if d := formatDate(rec.NotAfter); d != "" {
+		fields = append(fields, topDateField("expires", "Expires", d))
+	}
 	fields = append(fields,
 		metaTextField("cn", "Common Name", rec.CommonName),
 		metaTextField("sans", "SANs", joinCSV(rec.SANs)),
@@ -374,6 +552,11 @@ func x509CertToCreateParams(vaultID string, rec *store.X509CertRecord) sdk.ItemC
 		metaTextField("key_type", "Key Type", rec.KeyType),
 		metaTextField("ca_name", "Issuer CA", rec.CAName),
 		metaTextField("ca_vault", "Issuer Vault", rec.CAVault),
+	)
+	if sameVaultRef(vaultID, rec.CAVaultID, rec.CAItemID) {
+		fields = append(fields, metaRefField("ca_item_ref", "Issuer CA Item", rec.CAItemID))
+	}
+	fields = append(fields,
 		metaTextField("serial", "Serial", rec.Serial),
 		metaTextField("fingerprint_sha256", "Fingerprint SHA-256", rec.FingerprintSHA256),
 		metaTextField("not_before", "Not Before", formatTime(rec.NotBefore)),
@@ -445,6 +628,7 @@ func itemToX509Cert(vaultName string, item sdk.Item, includeKey bool) *store.X50
 		KeyType:           f["key_type"],
 		CAName:            f["ca_name"],
 		CAVault:           f["ca_vault"],
+		CAItemID:          f["ca_item_ref"],
 		Serial:            f["serial"],
 		FingerprintSHA256: f["fingerprint_sha256"],
 		NotBefore:         parseTime(f["not_before"]),
@@ -458,6 +642,9 @@ func itemToX509Cert(vaultName string, item sdk.Item, includeKey bool) *store.X50
 		CertPEM:           []byte(f["certificate"]),
 		FullChainPEM:      []byte(f["fullchain"]),
 		CreatedAt:         parseTime(f["created_at"]),
+	}
+	if rec.CAItemID != "" {
+		rec.CAVaultID = item.VaultID
 	}
 	if includeKey && f["private_key"] != "" {
 		rec.PrivateKeyPEM = []byte(f["private_key"])
@@ -496,6 +683,7 @@ func applyDestX509CertReplace(item *sdk.Item, rec *store.X509CertRecord) {
 	} else {
 		deleteField(item, "p12_passphrase")
 	}
+	setTopDateField(item, "expires", "Expires", rec.NotAfter)
 
 	status := rec.Status
 	if status == "" {
@@ -507,6 +695,7 @@ func applyDestX509CertReplace(item *sdk.Item, rec *store.X509CertRecord) {
 	setOrAppendMetaField(item, "key_type", "Key Type", rec.KeyType)
 	setOrAppendMetaField(item, "ca_name", "Issuer CA", rec.CAName)
 	setOrAppendMetaField(item, "ca_vault", "Issuer Vault", rec.CAVault)
+	setMetaRefField(item, "ca_item_ref", "Issuer CA Item", item.VaultID, rec.CAVaultID, rec.CAItemID)
 	setOrAppendMetaField(item, "serial", "Serial", rec.Serial)
 	setOrAppendMetaField(item, "fingerprint_sha256", "Fingerprint SHA-256", rec.FingerprintSHA256)
 	setOrAppendMetaField(item, "not_before", "Not Before", formatTime(rec.NotBefore))
@@ -538,19 +727,30 @@ func crlToCreateParams(vaultID string, rec *store.CRLRecord) sdk.ItemCreateParam
 	notes := fmt.Sprintf("opca X.509 CRL\nCA: %s\nCRL Number: %d\nRevoked Count: %d\nNext Update: %s",
 		rec.CAName, rec.CRLNumber, rec.RevokedCount, formatTime(rec.NextUpdate))
 
+	fields := make([]sdk.ItemField, 0, 7)
+	if d := formatDate(rec.NextUpdate); d != "" {
+		fields = append(fields, topDateField("expires", "Expires", d))
+	}
+	fields = append(fields,
+		metaTextField("ca_name", "CA Name", rec.CAName),
+	)
+	if sameVaultRef(vaultID, rec.CAVaultID, rec.CAItemID) {
+		fields = append(fields, metaRefField("ca_item_ref", "CA Item", rec.CAItemID))
+	}
+	fields = append(fields,
+		metaTextField("crl_number", "CRL Number", strconv.FormatUint(rec.CRLNumber, 10)),
+		metaTextField("this_update", "This Update", formatTime(rec.ThisUpdate)),
+		metaTextField("next_update", "Next Update", formatTime(rec.NextUpdate)),
+		metaTextField("revoked_count", "Revoked Count", strconv.Itoa(rec.RevokedCount)),
+		metaTextField("active_file_id", "Active File ID", fileIDCRLPEM),
+	)
+
 	return sdk.ItemCreateParams{
 		Category: sdk.ItemCategorySecureNote,
 		VaultID:  vaultID,
 		Title:    title,
 		Notes:    &notes,
-		Fields: []sdk.ItemField{
-			metaTextField("ca_name", "CA Name", rec.CAName),
-			metaTextField("crl_number", "CRL Number", strconv.FormatUint(rec.CRLNumber, 10)),
-			metaTextField("this_update", "This Update", formatTime(rec.ThisUpdate)),
-			metaTextField("next_update", "Next Update", formatTime(rec.NextUpdate)),
-			metaTextField("revoked_count", "Revoked Count", strconv.Itoa(rec.RevokedCount)),
-			metaTextField("active_file_id", "Active File ID", fileIDCRLPEM),
-		},
+		Fields:   fields,
 		Sections: metaSections(),
 		Tags:     []string{tagRoot, tagTypeX509CRL, caTag(rec.CAName)},
 		Files: []sdk.FileCreateParams{
@@ -564,22 +764,38 @@ func crlToCreateParams(vaultID string, rec *store.CRLRecord) sdk.ItemCreateParam
 	}
 }
 
+func applyCRLUpdate(item *sdk.Item, rec *store.CRLRecord) {
+	setTopDateField(item, "expires", "Expires", rec.NextUpdate)
+	setMetaRefField(item, "ca_item_ref", "CA Item", item.VaultID, rec.CAVaultID, rec.CAItemID)
+	setOrAppendMetaField(item, "crl_number", "CRL Number", strconv.FormatUint(rec.CRLNumber, 10))
+	setOrAppendMetaField(item, "this_update", "This Update", formatTime(rec.ThisUpdate))
+	setOrAppendMetaField(item, "next_update", "Next Update", formatTime(rec.NextUpdate))
+	setOrAppendMetaField(item, "revoked_count", "Revoked Count", strconv.Itoa(rec.RevokedCount))
+	item.Notes = fmt.Sprintf("opca X.509 CRL\nCA: %s\nCRL Number: %d\nRevoked Count: %d\nNext Update: %s",
+		rec.CAName, rec.CRLNumber, rec.RevokedCount, formatTime(rec.NextUpdate))
+}
+
 func itemToCRL(vaultName string, item sdk.Item, crlBytes []byte) *store.CRLRecord {
 	f := fieldMap(item.Fields)
 	num, _ := strconv.ParseUint(f["crl_number"], 10, 64)
 	revCount, _ := strconv.Atoi(f["revoked_count"])
-	return &store.CRLRecord{
+	rec := &store.CRLRecord{
 		ItemID:       item.ID,
 		VaultID:      item.VaultID,
 		VaultName:    vaultName,
 		ItemTitle:    item.Title,
 		CAName:       f["ca_name"],
+		CAItemID:     f["ca_item_ref"],
 		CRLNumber:    num,
 		ThisUpdate:   parseTime(f["this_update"]),
 		NextUpdate:   parseTime(f["next_update"]),
 		RevokedCount: revCount,
 		CRLPEM:       crlBytes,
 	}
+	if rec.CAItemID != "" {
+		rec.CAVaultID = item.VaultID
+	}
+	return rec
 }
 
 func sshCAToCreateParams(vaultID string, rec *store.SSHCARecord) sdk.ItemCreateParams {
@@ -685,9 +901,18 @@ func sshCertToCreateParams(vaultID string, rec *store.SSHCertRecord) (sdk.ItemCr
 			fields = append(fields, topConcealedField("private_key", "private_key", string(rec.PrivateKeyPEM)))
 		}
 	}
+	if d := formatDate(rec.ValidBefore); d != "" {
+		fields = append(fields, topDateField("expires", "Expires", d))
+	}
+	fields = appendSSHHostFields(fields, rec.Hosts)
 	fields = append(fields,
 		metaTextField("ca_name", "CA Name", rec.CAName),
 		metaTextField("ca_vault", "CA Vault", rec.CAVault),
+	)
+	if sameVaultRef(vaultID, rec.CAVaultID, rec.CAItemID) {
+		fields = append(fields, metaRefField("ca_item_ref", "Issuer CA Item", rec.CAItemID))
+	}
+	fields = append(fields,
 		metaTextField("role", "Role", rec.Role),
 		metaTextField("key_type", "Key Type", rec.KeyType),
 		metaTextField("key_id", "Key ID", rec.KeyID),
@@ -745,6 +970,7 @@ func itemToSSHCert(vaultName string, item sdk.Item, includeKey bool) *store.SSHC
 		ItemTitle:         item.Title,
 		CAName:            f["ca_name"],
 		CAVault:           f["ca_vault"],
+		CAItemID:          f["ca_item_ref"],
 		Role:              f["role"],
 		KeyType:           f["key_type"],
 		KeyID:             f["key_id"],
@@ -761,10 +987,14 @@ func itemToSSHCert(vaultName string, item sdk.Item, includeKey bool) *store.SSHC
 		RevocationReason:  f["revocation_reason"],
 		CertAuthorized:    f["certificate"],
 		NativeSSHItem:     nativeSSH,
+		Hosts:             extractSSHHostFields(item.Fields),
 		DestVault:         f["dest_vault"],
 		DestItemID:        f["dest_item_id"],
 		DestItemTitle:     f["dest_item_title"],
 		CreatedAt:         parseTime(f["created_at"]),
+	}
+	if rec.CAItemID != "" {
+		rec.CAVaultID = item.VaultID
 	}
 	if includeKey && f["private_key"] != "" {
 		if nativeSSH {
@@ -811,6 +1041,8 @@ func applyDestSSHCertReplace(item *sdk.Item, rec *store.SSHCertRecord) error {
 	} else {
 		deleteField(item, "private_key")
 	}
+	setTopDateField(item, "expires", "Expires", rec.ValidBefore)
+	setSSHHostFields(item, rec.Hosts)
 
 	status := rec.Status
 	if status == "" {
@@ -818,6 +1050,7 @@ func applyDestSSHCertReplace(item *sdk.Item, rec *store.SSHCertRecord) error {
 	}
 	setOrAppendMetaField(item, "ca_name", "CA Name", rec.CAName)
 	setOrAppendMetaField(item, "ca_vault", "CA Vault", rec.CAVault)
+	setMetaRefField(item, "ca_item_ref", "Issuer CA Item", item.VaultID, rec.CAVaultID, rec.CAItemID)
 	setOrAppendMetaField(item, "role", "Role", rec.Role)
 	setOrAppendMetaField(item, "key_type", "Key Type", rec.KeyType)
 	setOrAppendMetaField(item, "key_id", "Key ID", rec.KeyID)
@@ -857,19 +1090,26 @@ func krlToCreateParams(vaultID string, rec *store.KRLRecord) sdk.ItemCreateParam
 	notes := fmt.Sprintf("opca OpenSSH Key Revocation List\nCA: %s\nKRL Version: %d\nRevoked Count: %d\nGenerated At: %s",
 		rec.CAName, rec.Version, rec.RevokedCount, formatTime(rec.GeneratedAt))
 
+	fields := []sdk.ItemField{
+		metaTextField("ca_name", "CA Name", rec.CAName),
+	}
+	if sameVaultRef(vaultID, rec.CAVaultID, rec.CAItemID) {
+		fields = append(fields, metaRefField("ca_item_ref", "CA Item", rec.CAItemID))
+	}
+	fields = append(fields,
+		metaTextField("krl_version", "KRL Version", strconv.FormatUint(rec.Version, 10)),
+		metaTextField("generated_at", "Generated At", formatTime(rec.GeneratedAt)),
+		metaTextField("comment", "Comment", rec.Comment),
+		metaTextField("revoked_count", "Revoked Count", strconv.Itoa(rec.RevokedCount)),
+		metaTextField("active_file_id", "Active File ID", fileIDSSHKRL),
+	)
+
 	return sdk.ItemCreateParams{
 		Category: sdk.ItemCategorySecureNote,
 		VaultID:  vaultID,
 		Title:    title,
 		Notes:    &notes,
-		Fields: []sdk.ItemField{
-			metaTextField("ca_name", "CA Name", rec.CAName),
-			metaTextField("krl_version", "KRL Version", strconv.FormatUint(rec.Version, 10)),
-			metaTextField("generated_at", "Generated At", formatTime(rec.GeneratedAt)),
-			metaTextField("comment", "Comment", rec.Comment),
-			metaTextField("revoked_count", "Revoked Count", strconv.Itoa(rec.RevokedCount)),
-			metaTextField("active_file_id", "Active File ID", fileIDSSHKRL),
-		},
+		Fields:   fields,
 		Sections: metaSections(),
 		Tags:     []string{tagRoot, tagTypeSSHKRL, caTag(rec.CAName)},
 		Files: []sdk.FileCreateParams{
@@ -883,22 +1123,37 @@ func krlToCreateParams(vaultID string, rec *store.KRLRecord) sdk.ItemCreateParam
 	}
 }
 
+func applyKRLUpdate(item *sdk.Item, rec *store.KRLRecord) {
+	setMetaRefField(item, "ca_item_ref", "CA Item", item.VaultID, rec.CAVaultID, rec.CAItemID)
+	setOrAppendMetaField(item, "krl_version", "KRL Version", strconv.FormatUint(rec.Version, 10))
+	setOrAppendMetaField(item, "generated_at", "Generated At", formatTime(rec.GeneratedAt))
+	setOrAppendMetaField(item, "comment", "Comment", rec.Comment)
+	setOrAppendMetaField(item, "revoked_count", "Revoked Count", strconv.Itoa(rec.RevokedCount))
+	item.Notes = fmt.Sprintf("opca OpenSSH Key Revocation List\nCA: %s\nKRL Version: %d\nRevoked Count: %d\nGenerated At: %s",
+		rec.CAName, rec.Version, rec.RevokedCount, formatTime(rec.GeneratedAt))
+}
+
 func itemToKRL(vaultName string, item sdk.Item, krlBytes []byte) *store.KRLRecord {
 	f := fieldMap(item.Fields)
 	ver, _ := strconv.ParseUint(f["krl_version"], 10, 64)
 	revCount, _ := strconv.Atoi(f["revoked_count"])
-	return &store.KRLRecord{
+	rec := &store.KRLRecord{
 		ItemID:       item.ID,
 		VaultID:      item.VaultID,
 		VaultName:    vaultName,
 		ItemTitle:    item.Title,
 		CAName:       f["ca_name"],
+		CAItemID:     f["ca_item_ref"],
 		Version:      ver,
 		GeneratedAt:  parseTime(f["generated_at"]),
 		Comment:      f["comment"],
 		RevokedCount: revCount,
 		KRLBytes:     krlBytes,
 	}
+	if rec.CAItemID != "" {
+		rec.CAVaultID = item.VaultID
+	}
+	return rec
 }
 
 func formatTimePtr(t *time.Time) string {
